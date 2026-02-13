@@ -2,6 +2,11 @@
 
 A local read-only MCP server for Zotero collections and PDF page reading.
 
+## Versioning
+
+- Changelog: `CHANGELOG.md`
+- First release notes: `RELEASE_NOTES_v1.0.0.md`
+
 ## Features
 
 - `health_check`: verify Zotero paths and DB readability
