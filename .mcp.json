@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "zotero-local": {
+      "command": "node",
+      "args": [
+        "dist/index.js"
+      ],
+      "cwd": "."
+    }
+  }
+}
