@@ -1,6 +1,15 @@
 import fs from "node:fs/promises";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
+const DEFAULT_MAX_PDF_MB = 120;
+
+function resolveMaxPdfBytes(): number {
+  const raw = process.env.MCP_MAX_PDF_MB;
+  const parsed = raw ? Number(raw) : DEFAULT_MAX_PDF_MB;
+  const safe = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_PDF_MB;
+  return Math.floor(safe * 1024 * 1024);
+}
+
 export type PdfPageText = {
   page: number;
   text: string;
@@ -24,6 +33,15 @@ export async function readPdfPages(
   endPage: number,
   maxCharsPerPage: number
 ): Promise<PdfReadResult> {
+  const stat = await fs.stat(filePath);
+  const maxBytes = resolveMaxPdfBytes();
+  if (stat.size > maxBytes) {
+    throw new Error(
+      `PDF too large to parse safely (${stat.size} bytes > ${maxBytes} bytes). ` +
+        `Set MCP_MAX_PDF_MB to a higher value if needed.`
+    );
+  }
+
   const raw = await fs.readFile(filePath);
   const data = new Uint8Array(raw);
   const loadingTask = getDocument({ data });

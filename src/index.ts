@@ -1,22 +1,20 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod/v4";
 import { readPdfPages } from "./pdf.js";
 import { resolveZoteroPaths, ZoteroRepository, type SearchResultItem } from "./zotero.js";
+import { parseNaturalLanguageIntent, normalizeForMatch, tokenizeClaim } from "./queryUtils.js";
+import { debugLog } from "./logger.js";
+import packageJson from "../package.json" with { type: "json" };
 
 const server = new McpServer({
   name: "zotero-local-mcp",
-  version: "0.1.0"
+  version: packageJson.version
 });
 
 const repo = new ZoteroRepository();
 type CitationStyle = "apa" | "gbt";
-type ParsedNlIntent = {
-  query: string;
-  yearFrom?: number;
-  yearTo?: number;
-};
 
 function asJsonContent(data: unknown) {
   return [{ type: "text" as const, text: JSON.stringify(data, null, 2) }];
@@ -34,17 +32,6 @@ function withActionableError(error: unknown, action: string): Error {
   );
 }
 
-function normalizeForMatch(input: string): string {
-  return input.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-function tokenizeClaim(claim: string): string[] {
-  const parts = normalizeForMatch(claim)
-    .split(/[^a-z0-9\u4e00-\u9fff]+/i)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
-  return Array.from(new Set(parts)).slice(0, 12);
-}
 
 function extractEvidenceSnippets(text: string, tokens: string[], maxSnippets: number, maxSnippetChars: number): string[] {
   if (!text.trim()) return [];
@@ -110,34 +97,6 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
         reject(error);
       });
   });
-}
-
-function parseNaturalLanguageIntent(question: string): ParsedNlIntent {
-  const text = question.trim();
-  const years = Array.from(text.matchAll(/\b(19\d{2}|20\d{2}|21\d{2})\b/g)).map((m) => Number(m[1]));
-  let yearFrom: number | undefined;
-  let yearTo: number | undefined;
-  if (years.length === 1) {
-    yearFrom = years[0];
-    yearTo = years[0];
-  } else if (years.length >= 2) {
-    yearFrom = Math.min(...years);
-    yearTo = Math.max(...years);
-  }
-
-  const stripped = text
-    .replace(/\b(19\d{2}|20\d{2}|21\d{2})\b/g, " ")
-    .replace(/有关|相关|发表|文献|论文|查找|检索|帮我|一个|的/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const hasUsefulChars = /[a-z0-9\u4e00-\u9fff]{2,}/i.test(stripped) && !/^\?+$/.test(stripped);
-  const query = hasUsefulChars ? stripped : text;
-
-  return {
-    query: query || text,
-    yearFrom,
-    yearTo
-  };
 }
 
 function formatApaAuthor(name: string): string {
@@ -523,9 +482,10 @@ server.registerTool(
 server.registerTool(
   "get_item_children",
   {
-    description: "Get child items (notes/attachments/annotations) for a parent item key.",
+    description: "Get child items for a parent item key. Use filterType to narrow results: 'all' (default) returns notes+attachments+annotations, 'pdf' returns only PDF attachments, 'note' returns only notes.",
     inputSchema: {
-      itemKey: z.string().min(1).describe("Parent bibliographic item key.")
+      itemKey: z.string().min(1).describe("Parent bibliographic item key."),
+      filterType: z.enum(["all", "pdf", "note"]).default("all").describe("Filter children by type: 'all', 'pdf', or 'note'.")
     },
     annotations: {
       readOnlyHint: true,
@@ -534,10 +494,18 @@ server.registerTool(
       openWorldHint: false
     }
   },
-  async ({ itemKey }) => {
+  async ({ itemKey, filterType }) => {
     try {
+      if (filterType === "pdf") {
+        const attachments = await repo.listPdfAttachments(itemKey);
+        const result = { itemKey, filterType, returned: attachments.length, attachments };
+        return { content: asJsonContent(result), structuredContent: result };
+      }
       const children = await repo.listItemChildren(itemKey);
-      const result = { itemKey, returned: children.length, children };
+      const filtered = filterType === "note"
+        ? children.filter((c) => c.itemType === "note")
+        : children;
+      const result = { itemKey, filterType, returned: filtered.length, children: filtered };
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
       throw withActionableError(error, "get_item_children");
@@ -546,12 +514,13 @@ server.registerTool(
 );
 
 server.registerTool(
-  "get_notes",
+  "notes",
   {
-    description: "List note items, optionally limited to one parent item.",
+    description: "Query Zotero notes. Without query: list notes (optionally under a parent item). With query: search note content by keywords. Both query and parentItemKey can be combined.",
     inputSchema: {
-      parentItemKey: z.string().min(1).optional(),
-      limit: z.number().int().min(1).max(500).default(100)
+      query: z.string().min(1).optional().describe("Keyword query for note content. Omit to list all notes."),
+      parentItemKey: z.string().min(1).optional().describe("Limit to notes under this parent item."),
+      limit: z.number().int().min(1).max(500).default(30)
     },
     annotations: {
       readOnlyHint: true,
@@ -560,39 +529,25 @@ server.registerTool(
       openWorldHint: false
     }
   },
-  async ({ parentItemKey, limit }) => {
+  async ({ query, parentItemKey, limit }) => {
     try {
-      const notes = await repo.getNotes(parentItemKey, limit);
-      const result = { parentItemKey: parentItemKey ?? null, limit, returned: notes.length, notes };
+      let notes;
+      if (query) {
+        const searchResults = await repo.searchNotes(query, limit * 3);
+        if (parentItemKey) {
+          const parentItem = await repo.listItemChildren(parentItemKey);
+          const childKeys = new Set(parentItem.map((c) => c.itemKey));
+          notes = searchResults.filter((n) => childKeys.has(n.itemKey)).slice(0, limit);
+        } else {
+          notes = searchResults.slice(0, limit);
+        }
+      } else {
+        notes = await repo.getNotes(parentItemKey, limit);
+      }
+      const result = { query: query ?? null, parentItemKey: parentItemKey ?? null, limit, returned: notes.length, notes };
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
-      throw withActionableError(error, "get_notes");
-    }
-  }
-);
-
-server.registerTool(
-  "search_notes",
-  {
-    description: "Search within Zotero notes.",
-    inputSchema: {
-      query: z.string().min(1).describe("Keyword query for note content."),
-      limit: z.number().int().min(1).max(200).default(30)
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    }
-  },
-  async ({ query, limit }) => {
-    try {
-      const notes = await repo.searchNotes(query, limit);
-      const result = { query, limit, returned: notes.length, notes };
-      return { content: asJsonContent(result), structuredContent: result };
-    } catch (error) {
-      throw withActionableError(error, "search_notes");
+      throw withActionableError(error, "notes");
     }
   }
 );
@@ -641,11 +596,12 @@ server.registerTool(
 server.registerTool(
   "list_items",
   {
-    description: "List bibliographic items inside a collection key.",
+    description: "List or count bibliographic items inside a collection. Set countOnly=true to get just the count without fetching item details.",
     inputSchema: {
       collectionKey: z.string().min(1).describe("Collection key from list_collections."),
       limit: z.number().int().min(1).max(200).default(50),
-      offset: z.number().int().min(0).default(0)
+      offset: z.number().int().min(0).default(0),
+      countOnly: z.boolean().default(false).describe("If true, return only the item count (faster).")
     },
     annotations: {
       readOnlyHint: true,
@@ -654,67 +610,21 @@ server.registerTool(
       openWorldHint: false
     }
   },
-  async ({ collectionKey, limit, offset }) => {
+  async ({ collectionKey, limit, offset, countOnly }) => {
     try {
-      const result = await repo.listItems(collectionKey, limit, offset);
+      if (countOnly) {
+        const count = await repo.countItemsInCollection(collectionKey);
+        const result = { collectionKey, countOnly: true, paperCount: count };
+        return { content: asJsonContent(result), structuredContent: result };
+      }
+      const items = await repo.listItems(collectionKey, limit, offset);
+      const result = { collectionKey, limit, offset, countOnly: false, returned: items.length, items };
       return {
         content: asJsonContent(result),
-        structuredContent: { collectionKey, limit, offset, items: result }
+        structuredContent: result
       };
     } catch (error) {
       throw withActionableError(error, "list_items");
-    }
-  }
-);
-
-server.registerTool(
-  "list_pdf_attachments",
-  {
-    description: "List PDF attachments under a parent Zotero item key.",
-    inputSchema: {
-      itemKey: z.string().min(1).describe("Parent bibliographic item key.")
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    }
-  },
-  async ({ itemKey }) => {
-    try {
-      const result = await repo.listPdfAttachments(itemKey);
-      return {
-        content: asJsonContent(result),
-        structuredContent: { itemKey, attachments: result }
-      };
-    } catch (error) {
-      throw withActionableError(error, "list_pdf_attachments");
-    }
-  }
-);
-
-server.registerTool(
-  "count_items_in_collection",
-  {
-    description: "Count bibliographic items in a collection quickly.",
-    inputSchema: {
-      collectionKey: z.string().min(1).describe("Collection key from list_collections.")
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false
-    }
-  },
-  async ({ collectionKey }) => {
-    try {
-      const count = await repo.countItemsInCollection(collectionKey);
-      const result = { collectionKey, paperCount: count };
-      return { content: asJsonContent(result), structuredContent: result };
-    } catch (error) {
-      throw withActionableError(error, "count_items_in_collection");
     }
   }
 );
@@ -762,12 +672,90 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  "export_citations",
+  {
+    description: "Batch export formatted citations (references) for given items or an entire collection. Supports APA and GB/T 7714 (gbt) styles. Use this when building a bibliography or reference list.",
+    inputSchema: {
+      itemKeys: z.array(z.string().min(1)).optional().describe("List of item keys to export citations for."),
+      collectionKey: z.string().min(1).optional().describe("Export all items from this collection."),
+      style: z.enum(["apa", "gbt"]).default("gbt").describe("Citation style: 'apa' or 'gbt' (GB/T 7714)."),
+      limit: z.number().int().min(1).max(500).default(100).describe("Max items when using collectionKey.")
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKeys, collectionKey, style, limit }) => {
+    try {
+      if (!itemKeys?.length && !collectionKey) {
+        throw new Error("Provide either itemKeys or collectionKey. Both cannot be empty.");
+      }
+
+      let items: SearchResultItem[] = [];
+
+      if (itemKeys?.length) {
+        // Search for each item key individually and collect results
+        for (const key of itemKeys) {
+          const results = await repo.searchItemsSmart(key, 5, 0, {});
+          const match = results.find((r) => r.itemKey === key);
+          if (match) items.push(match);
+        }
+      }
+
+      if (collectionKey) {
+        // Get items from collection via search
+        const collectionItems = await repo.listItems(collectionKey, limit, 0);
+        // Convert ItemSummary to SearchResultItem by searching each
+        for (const ci of collectionItems) {
+          const results = await repo.searchItemsSmart(ci.title, 3, 0, {});
+          const match = results.find((r) => r.itemKey === ci.itemKey);
+          if (match && !items.some((i) => i.itemKey === match.itemKey)) {
+            items.push(match);
+          }
+        }
+      }
+
+      // Deduplicate by itemKey
+      const seen = new Set<string>();
+      items = items.filter((item) => {
+        if (seen.has(item.itemKey)) return false;
+        seen.add(item.itemKey);
+        return true;
+      });
+
+      const citations = items.map((item, index) => ({
+        index: index + 1,
+        itemKey: item.itemKey,
+        citation: formatCitation(item, style as CitationStyle)
+      }));
+
+      const citationText = citations.map((c) => `[${c.index}] ${c.citation}`).join("\n");
+
+      const result = {
+        style,
+        totalItems: citations.length,
+        citations,
+        formattedText: citationText
+      };
+
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "export_citations");
+    }
+  }
+);
+
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
 main().catch((error) => {
+  debugLog("startup", "fatal error", error);
   console.error("zotero-local-mcp failed to start:", error);
   process.exit(1);
 });

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "zotero-local": {
+      "command": "node",
+      "args": [
+        "C:/Users/16342/Documents/BaiduSyncdisk/APP/zoteromcp/dist/index.js"
+      ],
+      "cwd": "C:/Users/16342/Documents/BaiduSyncdisk/APP/zoteromcp",
+      "env": {
+        "ZOTERO_DATA_DIR": "C:/Users/16342/Zotero",
+        "MCP_DEBUG": "0",
+        "MCP_MAX_PDF_MB": "120"
+      }
+    }
+  }
+}

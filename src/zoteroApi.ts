@@ -6,6 +6,8 @@ type ApiCollection = {
   };
 };
 
+import { debugLog } from "./logger.js";
+
 type ApiItem = {
   key: string;
   data?: {
@@ -148,7 +150,8 @@ export class ZoteroApiClient {
           this.detectedBaseUrl = base;
           return base;
         }
-      } catch {
+      } catch (error) {
+        debugLog("api-detect", "candidate probe failed", { candidate: base, error });
         // Try next candidate.
       }
     }
@@ -240,7 +243,7 @@ export class ZoteroApiClient {
     return rows.length;
   }
 
-  async searchItems(query: string, limit: number, collectionKey?: string): Promise<ApiItemResult[]> {
+  async searchItems(query: string, limit: number, collectionKey?: string, offset = 0): Promise<ApiItemResult[]> {
     const base = await this.getBaseUrl();
     if (!base) {
       throw new Error("Zotero local API not available.");
@@ -250,12 +253,15 @@ export class ZoteroApiClient {
     const endpoint = collectionKey
       ? `${base}/users/0/collections/${encodeURIComponent(collectionKey)}/items/top`
       : `${base}/users/0/items/top`;
-    let start = 0;
-    while (results.length < limit) {
+    let start = Math.max(0, offset);
+    let pageCount = 0;
+    const maxPages = 200;
+    while (results.length < limit && pageCount < maxPages) {
       const url =
         `${endpoint}?` + `q=${encodeURIComponent(query)}&qmode=everything&limit=${pageSize}&start=${start}`;
       const page = await fetchJson<ApiItem[]>(url);
       if (page.length === 0) break;
+      pageCount += 1;
       results.push(
         ...page.map((r) => ({
           itemKey: r.key,
@@ -270,6 +276,9 @@ export class ZoteroApiClient {
       );
       if (page.length < pageSize) break;
       start += pageSize;
+    }
+    if (pageCount >= maxPages) {
+      debugLog("api", "searchItems pagination reached max pages", { query, limit, offset, collectionKey, maxPages });
     }
     return results.slice(0, limit);
   }

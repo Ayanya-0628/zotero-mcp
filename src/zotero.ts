@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { ZoteroApiClient } from "./zoteroApi.js";
+import { debugLog } from "./logger.js";
 
 export type CollectionNode = {
   key: string;
@@ -104,6 +105,22 @@ export type HealthCheckResult = {
 
 type SqliteDb = InstanceType<typeof Database>;
 
+type ZoteroApiClientLike = Pick<
+  ZoteroApiClient,
+  | "isAvailable"
+  | "getBaseUrl"
+  | "listCollections"
+  | "listItems"
+  | "countItemsInCollection"
+  | "searchItems"
+  | "listRecent"
+  | "listTags"
+  | "listItemChildren"
+  | "searchNotes"
+  | "listPdfAttachments"
+  | "getAttachmentByKey"
+>;
+
 function defaultZoteroDataDir(): string {
   const home = process.env.USERPROFILE ?? process.env.HOME;
   if (!home) {
@@ -179,7 +196,7 @@ function isLikelyPdfAttachment(contentType: string | null, dbPath: string | null
   );
 }
 
-function resolveAttachmentFsPath(storageDir: string, attachmentKey: string, dbPath: string | null): string | null {
+export function resolveAttachmentFsPath(storageDir: string, attachmentKey: string, dbPath: string | null): string | null {
   if (!dbPath) {
     const fallback = path.join(storageDir, attachmentKey);
     if (fs.existsSync(fallback)) {
@@ -203,8 +220,13 @@ function resolveAttachmentFsPath(storageDir: string, attachmentKey: string, dbPa
 }
 
 export class ZoteroRepository {
-  private readonly paths = resolveZoteroPaths();
-  private readonly api = new ZoteroApiClient();
+  private readonly paths: ReturnType<typeof resolveZoteroPaths>;
+  private readonly api: ZoteroApiClientLike;
+
+  constructor(options?: { paths?: ReturnType<typeof resolveZoteroPaths>; apiClient?: ZoteroApiClientLike }) {
+    this.paths = options?.paths ?? resolveZoteroPaths();
+    this.api = options?.apiClient ?? new ZoteroApiClient();
+  }
 
   async healthCheck(): Promise<HealthCheckResult> {
     const { dataDir, dbPath, storageDir } = this.paths;
@@ -224,7 +246,8 @@ export class ZoteroRepository {
         const items = db.prepare("SELECT COUNT(*) as c FROM items").get() as { c: number };
         counts = { collections: collections.c, items: items.c };
         db.close();
-      } catch {
+      } catch (error) {
+        debugLog("health", "SQLite readability check failed", error);
         readableDb = false;
       }
     }
@@ -248,7 +271,8 @@ export class ZoteroRepository {
     if (await this.api.isAvailable()) {
       try {
         return await this.api.listCollections();
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listCollections API failed; switching to SQLite", error);
         // Fall back to SQLite mode.
       }
     }
@@ -282,7 +306,8 @@ export class ZoteroRepository {
           date: extractYear(r.date),
           creators: r.creators
         }));
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listItems API failed; switching to SQLite", { collectionKey, limit, offset, error });
         // Fall back to SQLite mode.
       }
     }
@@ -387,7 +412,8 @@ export class ZoteroRepository {
     if (await this.api.isAvailable()) {
       try {
         return await this.api.countItemsInCollection(collectionKey);
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "countItemsInCollection API failed; switching to SQLite", { collectionKey, error });
         // Fall back to SQLite mode.
       }
     }
@@ -432,7 +458,8 @@ export class ZoteroRepository {
           date: extractYear(r.date),
           creators: r.creators
         }));
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listRecent API failed; switching to SQLite", { limit, error });
         // Fall back to SQLite mode.
       }
     }
@@ -518,7 +545,8 @@ export class ZoteroRepository {
       try {
         const tags = await this.api.listTags(limit);
         return tags.map((t) => ({ tag: t.tag, count: 0 }));
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listTags API failed; switching to SQLite", { limit, error });
         // Fall back to SQLite mode.
       }
     }
@@ -547,7 +575,8 @@ export class ZoteroRepository {
     if (await this.api.isAvailable()) {
       try {
         return await this.api.listItemChildren(itemKey);
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listItemChildren API failed; switching to SQLite", { itemKey, error });
         // Fall back to SQLite mode.
       }
     }
@@ -615,7 +644,8 @@ export class ZoteroRepository {
         }
         const rows = await this.api.searchNotes("", limit);
         return rows;
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "getNotes API failed; switching to SQLite", { parentItemKey, limit, error });
         // Fall back to SQLite mode.
       }
     }
@@ -648,7 +678,8 @@ export class ZoteroRepository {
     if (await this.api.isAvailable()) {
       try {
         return await this.api.searchNotes(query, limit);
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "searchNotes API failed; switching to SQLite", { query, limit, error });
         // Fall back to SQLite mode.
       }
     }
@@ -704,7 +735,8 @@ export class ZoteroRepository {
   async searchItems(query: string, limit = 30, offset = 0, filters?: SearchFilters): Promise<SearchResultItem[]> {
     if (await this.api.isAvailable()) {
       try {
-        const apiRows = await this.api.searchItems(query, Math.max(60, limit * 3), filters?.collectionKey);
+        const fetchLimit = Math.max(120, (offset + limit) * 4);
+        const apiRows = await this.api.searchItems(query, fetchLimit, filters?.collectionKey, 0);
         const prepared = apiRows.map((r) => ({
           itemKey: r.itemKey,
           itemType: r.itemType,
@@ -765,7 +797,8 @@ export class ZoteroRepository {
           .sort((a, b) => b.score - a.score || (b.date || "").localeCompare(a.date || ""));
 
         return scored.slice(offset, offset + limit);
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "searchItems API failed; switching to SQLite", { query, limit, offset, filters, error });
         // Fall back to SQLite mode.
       }
     }
@@ -789,33 +822,9 @@ export class ZoteroRepository {
         collectionId = collection.collectionID;
       }
 
-      const rows = db
-        .prepare(
-          `
-          SELECT
-            i.itemID as itemID,
-            i.key as itemKey,
-            it.typeName as itemType,
-            MAX(CASE WHEN f.fieldName = 'title' THEN idv.value END) as title,
-            MAX(CASE WHEN f.fieldName = 'date' THEN idv.value END) as dateValue,
-            MAX(CASE WHEN f.fieldName = 'abstractNote' THEN idv.value END) as abstractNote,
-            MAX(CASE WHEN f.fieldName = 'publicationTitle' THEN idv.value END) as publicationTitle
-          FROM items i
-          JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
-          LEFT JOIN itemData id ON id.itemID = i.itemID
-          LEFT JOIN fields f ON f.fieldID = id.fieldID
-          LEFT JOIN itemDataValues idv ON idv.valueID = id.valueID
-          WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
-            AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
-            AND (@collectionID IS NULL OR i.itemID IN (
-              SELECT ci.itemID FROM collectionItems ci WHERE ci.collectionID = @collectionID
-            ))
-          GROUP BY i.itemID
-          ORDER BY i.dateModified DESC
-          LIMIT 1200
-          `
-        )
-        .all({ collectionID: collectionId ?? null }) as Array<{
+      const pageSize = 500;
+      const maxRows = Math.max(2000, (offset + limit) * 12);
+      const rows: Array<{
         itemID: number;
         itemKey: string;
         itemType: string;
@@ -823,7 +832,55 @@ export class ZoteroRepository {
         dateValue: string | null;
         abstractNote: string | null;
         publicationTitle: string | null;
-      }>;
+      }> = [];
+      let pageOffset = 0;
+
+      while (rows.length < maxRows) {
+        const pageRows = db
+          .prepare(
+            `
+            SELECT
+              i.itemID as itemID,
+              i.key as itemKey,
+              it.typeName as itemType,
+              MAX(CASE WHEN f.fieldName = 'title' THEN idv.value END) as title,
+              MAX(CASE WHEN f.fieldName = 'date' THEN idv.value END) as dateValue,
+              MAX(CASE WHEN f.fieldName = 'abstractNote' THEN idv.value END) as abstractNote,
+              MAX(CASE WHEN f.fieldName = 'publicationTitle' THEN idv.value END) as publicationTitle
+            FROM items i
+            JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
+            LEFT JOIN itemData id ON id.itemID = i.itemID
+            LEFT JOIN fields f ON f.fieldID = id.fieldID
+            LEFT JOIN itemDataValues idv ON idv.valueID = id.valueID
+            WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
+              AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+              AND (@collectionID IS NULL OR i.itemID IN (
+                SELECT ci.itemID FROM collectionItems ci WHERE ci.collectionID = @collectionID
+              ))
+            GROUP BY i.itemID
+            ORDER BY i.dateModified DESC
+            LIMIT @pageSize OFFSET @pageOffset
+            `
+          )
+          .all({ collectionID: collectionId ?? null, pageSize, pageOffset }) as Array<{
+          itemID: number;
+          itemKey: string;
+          itemType: string;
+          title: string | null;
+          dateValue: string | null;
+          abstractNote: string | null;
+          publicationTitle: string | null;
+        }>;
+
+        if (pageRows.length === 0) break;
+        rows.push(...pageRows);
+        if (pageRows.length < pageSize) break;
+        pageOffset += pageSize;
+      }
+
+      if (rows.length >= maxRows) {
+        debugLog("search", "SQLite candidate cap reached", { query, offset, limit, maxRows });
+      }
 
       if (rows.length === 0) {
         return [];
@@ -973,11 +1030,17 @@ export class ZoteroRepository {
   async searchItemsSmart(query: string, limit = 30, offset = 0, filters?: SearchFilters): Promise<SearchResultItem[]> {
     const variants = expandQueryVariants(query);
     const aggregate = new Map<string, SearchResultItem>();
-    for (let i = 0; i < variants.length; i += 1) {
-      const variant = variants[i];
-      const variantResults = await this.searchItems(variant, Math.max(limit * 2, 20), 0, filters);
-      const variantBoost = i === 0 ? 4 : 0;
-      for (const item of variantResults) {
+    const fetchPerVariant = Math.max((offset + limit) * 3, 40);
+    const variantResults = await Promise.all(
+      variants.map(async (variant, index) => ({
+        index,
+        items: await this.searchItems(variant, fetchPerVariant, 0, filters)
+      }))
+    );
+
+    for (const { index, items } of variantResults) {
+      const variantBoost = index === 0 ? 4 : 0;
+      for (const item of items) {
         const existing = aggregate.get(item.itemKey);
         const adjustedScore = item.score + variantBoost;
         if (!existing || adjustedScore > existing.score) {
@@ -1015,7 +1078,8 @@ export class ZoteroRepository {
             sizeBytes
           };
         });
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "listPdfAttachments API failed; switching to SQLite", { parentItemKey, error });
         // Fall back to SQLite mode.
       }
     }
@@ -1095,7 +1159,8 @@ export class ZoteroRepository {
           fileExists,
           sizeBytes
         };
-      } catch {
+      } catch (error) {
+        debugLog("fallback", "getPdfAttachmentByKey API failed; switching to SQLite", { attachmentKey, error });
         // Fall back to SQLite mode.
       }
     }

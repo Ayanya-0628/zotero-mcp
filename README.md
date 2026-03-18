@@ -66,12 +66,14 @@ npm start
 - `ZOTERO_DB_PATH` (optional, default: `${ZOTERO_DATA_DIR}\\zotero.sqlite`)
 - `ZOTERO_STORAGE_DIR` (optional, default: `${ZOTERO_DATA_DIR}\\storage`)
 - `ZOTERO_API_BASE_URL` (optional, e.g. `http://127.0.0.1:23119/api`)
+- `MCP_DEBUG` (optional: `1/true/on` to print fallback and API detection logs)
+- `MCP_MAX_PDF_MB` (optional: max allowed PDF size for parsing, default `120`)
 
 See `.env.example`.
 
 ## Project-level MCP config (`.mcp.json`)
 
-This repo ships with:
+This repo ships with (for local development inside this repo):
 
 ```json
 {
@@ -86,6 +88,9 @@ This repo ships with:
 ```
 
 If your Zotero path is non-default, set env vars in your MCP client or via `.env`.
+
+For using this MCP from other projects, prefer an absolute-path client config to avoid `cwd` ambiguity.
+See `mcp.client.example.json`.
 
 ## Example MCP client config (custom path)
 
@@ -126,6 +131,7 @@ If your Zotero path is non-default, set env vars in your MCP client or via `.env
   - Expected for this project. Check tools (`health_check`) instead of resources.
 - Slow calls:
   - Reduce `maxPdfCandidates`, `pagesPerPdf`, and `pdfConcurrency` in `find_claim_evidence`.
+  - For very large attachments, increase `MCP_MAX_PDF_MB` only when necessary.
 - Write/delete not working:
   - This MCP is read-only by design. Local Zotero API may also reject write methods.
 
