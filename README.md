@@ -1,59 +1,111 @@
-﻿# zotero-local-mcp
+# zotero-local-mcp
 
-A local-first MCP server for Zotero collections, PDF page reading, and safe PDF import through Zotero Connector.
+A local-first MCP server for Zotero: search and read your library, read PDF text and
+gather page-level evidence, and **write** to your library (add/update/delete items,
+manage collections/tags/notes) — all against the running Zotero desktop app on
+`127.0.0.1:23119`, never the cloud API.
+
+Reads use Zotero's local `/api` (with a SQLite read fallback). **Writes** run through a
+small companion plugin, **Zotero Write Endpoint** (in [`zotero-write-endpoint/`](zotero-write-endpoint/)),
+because Zotero's official local API is read-only (`POST/PATCH/DELETE` → 405/501). The
+plugin performs every write in-process via Zotero's own `item.saveTx()` — safe, no direct
+SQLite writes, and works while Zotero is open.
 
 ## Versioning
 
 - Changelog: `CHANGELOG.md`
 - First release notes: `RELEASE_NOTES_v1.0.0.md`
 
-## Features
+## Tools
 
-- `health_check`: verify Zotero paths and DB readability
-- `list_collections`: list folder/collection tree
+### Search & read
+
+- `health_check`: verify Zotero paths, local API availability, DB readability
+- `list_collections`: list the folder/collection tree
 - `list_items`: list bibliographic items in a collection
-- `count_items_in_collection`: count papers in a collection with one call
-- `search_items`: search items across your full Zotero library
-- `ask_zotero_nl`: ask in natural language; auto-extract year filters and run search
+- `search_items`: search across the full library (filters: `yearFrom`/`yearTo`, `authorIncludes`, `collectionKey`)
+- `search_by_doi`: find items by exact DOI (use before `add_by_doi` to avoid duplicates)
 - `search_by_tag`: search by include/exclude tags with optional collection filter
-- `get_recent`: list recently modified top-level items
+- `ask_zotero_nl`: natural-language query; auto-extracts year filters and expands CN→EN terms
+- `get_recent`: recently modified top-level items
 - `get_tags`: list available tags
-- `get_item_children`: list child notes/attachments/annotations of one item
-- `get_notes`: list notes globally or under one parent item
-- `search_notes`: search note content
-- `list_pdf_attachments`: list PDF attachments for an item
-- `read_pdf_pages`: read text from specific pages directly from local PDF files (no `.txt` file output)
-- `find_claim_evidence`: input a claim, get ranked papers with deduplicated page-level PDF evidence snippets and formatted citations
-- `import_pdf`: import a local PDF into Zotero through the Connector write API and optionally wait for metadata recognition
+- `get_item_children`: child notes/attachments/annotations of an item
+- `get_annotations`: annotations of an item
+- `notes`: list/search notes globally or under a parent
+- `export_citations`: formatted citations for items
+- `list_items_missing_pdf`: items without a PDF attachment
+
+### PDF & evidence
+
+- `read_pdf_pages`: read text from specific pages of local PDFs (no `.txt` output)
+- `find_claim_evidence`: input a claim → ranked papers with deduplicated page-level PDF
+  evidence snippets and formatted citations
+- `import_pdf`: import a local PDF via the Zotero **Connector** write API (auto-recognises
+  metadata, optional collection filing). Uses `/connector/*`, not the write plugin.
+
+### Write — requires the *Zotero Write Endpoint* plugin (see below)
+
+- `add_by_doi`: add an item by DOI (metadata fetched via CrossRef)
+- `add_item_manual`: create an item from explicit fields
+- `update_item`: update fields/creators/tags of an existing item
+- `delete_item`: delete an item
+- `add_to_collection` / `remove_from_collection`: file/unfile an item
+- `create_collection`: create a collection (optionally nested)
+- `add_tag` / `remove_tag`: manage an item's tags
+- `add_note_to_item`: attach a child note
+- `attach_url`: attach a linked URL
+
+Without the plugin installed, the write tools return a clear error explaining that the
+official local API is read-only and the plugin is required.
 
 ## Prerequisites
 
 - Node.js 20+
-- Local Zotero data directory (default: `%USERPROFILE%\\Zotero`)
+- The Zotero desktop app running, with "Allow other applications on this computer to
+  communicate with Zotero" enabled (Settings → Advanced)
+- Local Zotero data directory (default: `%USERPROFILE%\Zotero`)
 
-## Install
+## Install (server)
 
 ```bash
 npm install
-npm run check
 npm run build
 ```
 
-## Quick Start (for new users)
+## Write support — install the companion plugin
 
-1. Clone and install:
+The write tools need the **Zotero Write Endpoint** plugin, which registers
+`/zotero-write/*` on Zotero's built-in server. Compatible with Zotero 7 / 8 / 9.
+
+1. Download the latest `zotero-write-endpoint.xpi` from the
+   [`plugin-latest` release](../../releases/tag/plugin-latest)
+   (or build it from [`zotero-write-endpoint/`](zotero-write-endpoint/)).
+2. Zotero → **Tools → Plugins → ⚙ → Install Plugin From File…** → pick the `.xpi` → restart Zotero.
+3. Verify: `curl http://127.0.0.1:23119/zotero-write/version`.
+
+The plugin **auto-updates** from the `plugin-latest` release (its `update_url` points there),
+so once installed you get future versions through Zotero's normal update prompt. See
+[`zotero-write-endpoint/README.md`](zotero-write-endpoint/README.md) for the endpoint list
+and the release/build steps.
+
+> Zotero 9 note: a plugin's `manifest.json` **must** include
+> `applications.zotero.update_url`, or installation fails with a misleading
+> "not compatible with this version" error.
+
+## Quick start
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/Ayanya-0628/zotero-mcp.git
 cd zoteromcp
 npm install
 npm run build
 ```
 
-2. Ensure project-level MCP config exists (`.mcp.json` is included in this repo).
-3. Optional: copy `.env.example` to `.env` and set custom Zotero path if your data is not in default location.
-4. In your MCP client, verify `zotero-local` is loaded.
-5. Run `health_check` first; then run `list_collections` / `search_items`.
+1. `.mcp.json` (project-level) is included for local development.
+2. Optional: copy `.env.example` → `.env` and set a custom Zotero path.
+3. In your MCP client, confirm `zotero-local` is loaded.
+4. Run `health_check`, then `list_collections` / `search_items`.
+5. For writes, install the companion plugin (above).
 
 ## Run (stdio MCP, manual)
 
@@ -63,37 +115,28 @@ npm start
 
 ## Environment variables
 
-- `ZOTERO_DATA_DIR` (default: `%USERPROFILE%\\Zotero`)
-- `ZOTERO_DB_PATH` (optional, default: `${ZOTERO_DATA_DIR}\\zotero.sqlite`)
-- `ZOTERO_STORAGE_DIR` (optional, default: `${ZOTERO_DATA_DIR}\\storage`)
-- `ZOTERO_API_BASE_URL` (optional, e.g. `http://127.0.0.1:23119/api`)
-- `MCP_DEBUG` (optional: `1/true/on` to print fallback and API detection logs)
-- `MCP_MAX_PDF_MB` (optional: max allowed PDF size for parsing, default `120`)
+- `ZOTERO_DATA_DIR` (default: `%USERPROFILE%\Zotero`)
+- `ZOTERO_DB_PATH` (default: `${ZOTERO_DATA_DIR}\zotero.sqlite`)
+- `ZOTERO_STORAGE_DIR` (default: `${ZOTERO_DATA_DIR}\storage`)
+- `ZOTERO_API_BASE_URL` (e.g. `http://127.0.0.1:23119/api`)
+- `MCP_DEBUG` (`1/true/on` to print API-detection and fallback logs)
+- `MCP_MAX_PDF_MB` (max PDF size for parsing, default `120`)
 
 See `.env.example`.
 
-## Project-level MCP config (`.mcp.json`)
+## MCP client config
 
-This repo ships with (for local development inside this repo):
+Project-level (`.mcp.json`, shipped in this repo):
 
 ```json
 {
   "mcpServers": {
-    "zotero-local": {
-      "command": "node",
-      "args": ["dist/index.js"],
-      "cwd": "."
-    }
+    "zotero-local": { "command": "node", "args": ["dist/index.js"], "cwd": "." }
   }
 }
 ```
 
-If your Zotero path is non-default, set env vars in your MCP client or via `.env`.
-
-For using this MCP from other projects, prefer an absolute-path client config to avoid `cwd` ambiguity.
-See `mcp.client.example.json`.
-
-## Example MCP client config (custom path)
+Absolute-path config for use from other projects (avoids `cwd` ambiguity):
 
 ```json
 {
@@ -101,75 +144,32 @@ See `mcp.client.example.json`.
     "zotero-local": {
       "command": "node",
       "args": ["C:/path/to/zoteromcp/dist/index.js"],
-      "env": {
-        "ZOTERO_DATA_DIR": "C:/Users/yourname/Zotero"
-      }
+      "env": { "ZOTERO_DATA_DIR": "C:/Users/yourname/Zotero" }
     }
   }
 }
 ```
 
-## Notes
+## Architecture notes
 
-- Read operations use Zotero's local `/api` endpoint or SQLite fallback.
-- PDF import uses Zotero Connector's write endpoint `/connector/saveStandaloneAttachment`; it does not edit `zotero.sqlite` directly.
-- API-first mode: the server auto-detects local Zotero API endpoint from common candidates:
-  - `http://127.0.0.1:23119/api`
-  - `http://localhost:23119/api`
-- If API is unavailable, it falls back to SQLite read mode.
-- `zotero-local` is tool-oriented MCP. `list_mcp_resources` can be empty while tools are fully usable.
-
-## Verification checklist
-
-- `health_check` returns either:
-  - `api.available = true`, or
-  - `readable.dbPath = true`
-- `list_collections` returns non-empty collection list
-- `search_items` returns results for a common keyword (e.g. `nitrogen`)
+- **Reads**: Zotero local `/api` (auto-detected among `127.0.0.1:23119` / `localhost:23119`),
+  with a SQLite read fallback.
+- **Writes**: routed to the *Zotero Write Endpoint* plugin's `/zotero-write/*` endpoints,
+  which call `item.saveTx()` in-process. The server never edits `zotero.sqlite` directly.
+- **`import_pdf`**: uses the Zotero Connector write API (`/connector/*`), independent of the plugin.
+- `zotero-local` is tool-oriented; `list_mcp_resources` may be empty while tools work fully.
 
 ## Troubleshooting
 
-- MCP appears loaded but no resources:
-  - Expected for this project. Check tools (`health_check`) instead of resources.
-- Slow calls:
-  - Reduce `maxPdfCandidates`, `pagesPerPdf`, and `pdfConcurrency` in `find_claim_evidence`.
-  - For very large attachments, increase `MCP_MAX_PDF_MB` only when necessary.
-- PDF import not working:
-  - Keep Zotero open.
-  - In Zotero preferences, allow other applications on this computer to communicate with Zotero.
-  - Confirm `http://127.0.0.1:23119/connector/ping` returns "Zotero is running".
+- **Write tools fail / "local API is read-only"**: install the companion plugin and restart
+  Zotero; confirm `http://127.0.0.1:23119/zotero-write/version` responds.
+- **MCP loaded but no resources**: expected — check tools (`health_check`) instead.
+- **PDF import not working**: keep Zotero open; allow other apps to communicate with Zotero;
+  confirm `http://127.0.0.1:23119/connector/ping` returns "Zotero is running".
+- **Slow `find_claim_evidence`**: lower `maxPdfCandidates` / `pdfConcurrency`; raise
+  `MCP_MAX_PDF_MB` only when needed.
 
-## Recommended workflow for argument-to-paper retrieval
+## Natural-language retrieval
 
-1. Call `find_claim_evidence` directly with your claim.
-2. If results are sparse, call `search_items` with a shorter keyword query and then inspect PDFs via `read_pdf_pages`.
-
-### Advanced filters
-
-`search_items` and `find_claim_evidence` support:
-
-- `yearFrom` / `yearTo`
-- `authorIncludes`
-- `collectionKey`
-
-`find_claim_evidence` additionally supports:
-
-- `citationStyle`: `apa` or `gbt`
-- `maxPdfCandidates`: max number of candidates to parse PDF for evidence
-- `pdfConcurrency`: parallel PDF parsing workers
-- `perPdfTimeoutMs`: timeout per PDF parsing task
-
-Citation notes:
-
-- Current citation output is simplified (`citationIsSimplified: true`).
-
-## Natural language retrieval
-
-You can use `ask_zotero_nl` with a single sentence, for example:
-
-- `找2024年发表的有关冠层光氮分布的文献`
-
-Behavior:
-
-- Automatically extracts year constraints from the sentence.
-- Expands common Chinese domain terms to English search variants (useful when titles are mostly English).
+`ask_zotero_nl` accepts a single sentence, e.g. `找2024年发表的有关冠层光氮分布的文献` — it
+extracts year constraints and expands common Chinese domain terms to English search variants.

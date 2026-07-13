@@ -43,7 +43,25 @@ The format is inspired by Keep a Changelog and follows semantic versioning where
 - Added request timeout handling for local API calls.
 - Tightened PDF attachment detection logic to reduce false positives.
 - PDF loading task cleanup to reduce resource pressure in repeated calls.
-# Unreleased
+## [Unreleased]
 
-- Added `import_pdf` MCP tool for importing local PDFs through Zotero Connector's `/connector/saveStandaloneAttachment` endpoint.
-- Added `ZoteroConnectorClient` with PDF validation and connector availability detection.
+### Added
+
+- **Write tools** backed by the *Zotero Write Endpoint* companion plugin (in-process
+  `item.saveTx()`, Zotero 7/8/9): `add_by_doi`, `add_item_manual`, `update_item`,
+  `delete_item`, `add_to_collection`, `remove_from_collection`, `create_collection`,
+  `add_tag`, `remove_tag`, `add_note_to_item`, `attach_url`.
+- `import_pdf` — import local PDFs via Zotero Connector's write API.
+- `export_citations`, `get_annotations`, `list_items_missing_pdf`, `search_by_doi`.
+- Companion plugin source in `zotero-write-endpoint/`, published to the `plugin-latest`
+  GitHub release with `update.json` for in-Zotero auto-update.
+- `ZoteroConnectorClient` with PDF validation and connector availability detection.
+
+### Changed
+
+- Writes route through the plugin's `/zotero-write/*` endpoints instead of the official
+  local API, which is read-only (`POST/PATCH/DELETE` → 405/501).
+- Consolidated the note/PDF tool set; tools are now grouped as read/search + PDF/evidence
+  + write (see README).
+- Rewrote `README.md` to document the write architecture, full tool set, and plugin
+  install / auto-update.
