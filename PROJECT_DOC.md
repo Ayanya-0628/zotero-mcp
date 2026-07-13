@@ -34,6 +34,31 @@
 - `list_pdf_attachments`
 - `read_pdf_pages`
 - `find_claim_evidence`
+- `add_by_doi`（写入，Crossref → Zotero 本地 API）
+- `add_to_collection`（写入，PATCH `collections` 字段）
+- `remove_from_collection`（写入，PATCH `collections` 字段）
+- `add_item_manual`（写入，任意 itemType + 字段；中文文献 / 政府文件用）
+- `list_items_missing_pdf`（只读，collection 内无 PDF 附件的条目清单，用于 CRS 求助）
+- `add_note_to_item`（写入，子 note）
+- `add_tag` / `remove_tag`（写入，PATCH `tags` 字段）
+- `update_item`（写入，PATCH 任意字段；带 If-Unmodified-Since-Version）
+- `search_by_doi`（只读，DOI 精确匹配；建议在 `add_by_doi` 前调用避免重复）
+- `delete_item`（写入，DELETE；需 `confirm=true` 安全锁）
+- `create_collection`（写入，POST `/users/0/collections`，支持嵌套）
+- `attach_url`（写入，linked_url 子附件）
+- `import_pdf`（写入，本地 PDF → Zotero connector `/saveStandaloneAttachment`；可选 `collectionKey`，**主路径**走 `/connector/updateSession`（saveStandaloneAttachment 之后立即把 session target 改为目标 collection 的 connector treeViewID，即使 Zotero 没识别成 parent item，PDF 也已经归到正确文件夹）；通过 `repo.listCollections()`（local API）拿到 collection name → `/connector/getSelectedCollection` 拿到所有 connector targets → 按 name 匹配出 treeViewID（"C<n>"）；name 重名或 updateSession 报错时**兜底**走 `writer.addToCollection(itemKey, collectionKey)`（local API PATCH，需识别成功）；`autoDetectDoi=true`（默认）时调 `extractDoiFromPdf` 扫前 2 页提取 DOI 提高识别命中率；`force=false`（默认）时写入前调 `searchByDoi` 去重，命中则跳过导入返回 existing item；结果中 `collectionAssignment.path` 标明走的哪条路径，`collectionResolution` 给 name→treeViewID 映射诊断，`doiDetection`/`dedup` 标明 DOI 自动检测与去重结果）
+- `get_annotations`（只读，本地 API；通过 `/users/0/items?itemType=annotation&parentItem=<key>` 拿 Zotero PDF 高亮/注释/批注；`itemKey` 可以是 paper 或 attachment，paper 时自动遍历其 PDF attachments 聚合）
+- `search_by_doi`（只读，本地 API；DOI 字段精确匹配，去前缀 `https://doi.org/`；用于 `add_by_doi`/`import_pdf` 前置 dedup）
+- `add_by_doi`（写入，Crossref → local API；`force=false` 默认前置 dedup，命中则返回 existing 不创建）
+- `add_to_collection`（写入，PATCH `collections` 字段）
+- `remove_from_collection`（写入，PATCH `collections` 字段移除）
+- `create_collection`（写入，POST `/users/0/collections`，支持嵌套 `parentCollection`）
+- `update_item`（写入，PATCH 任意字段；带 If-Unmodified-Since-Version）
+- `delete_item`（写入，DELETE；需 `confirm=true` 安全锁）
+- `add_note_to_item`（写入，子 note，HTML 格式）
+- `attach_url`（写入，linked_url 子附件）
+- `add_tag` / `remove_tag`（写入，PATCH `tags` 字段）
+- `add_item_manual`（写入，任意 itemType + 字段；中文文献 / 政府文件 / 无 DOI 文档用）
 
 ## 3. 架构说明
 
@@ -50,6 +75,10 @@
   - 检索、过滤、附件路径解析等
 - `src/pdf.ts`
   - `pdfjs-dist` 读取 PDF 页文本
+- `src/zoteroWrite.ts`
+  - 写入客户端（基于本地 API `POST /users/0/items` + `PATCH /users/0/items/{key}`）
+  - Crossref → Zotero itemType 映射、abstract JATS 标签清理、版本号校验（`If-Unmodified-Since-Version`）
+  - 错误信息内含 Zotero 7+ 本地 API 写入开关引导（`extensions.zotero.httpServer.localAPI.enabled`）
 
 ## 4. 运行与配置
 

@@ -2,8 +2,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod/v4";
-import { readPdfPages } from "./pdf.js";
+import { readPdfPages, extractDoiFromPdf } from "./pdf.js";
 import { resolveZoteroPaths, ZoteroRepository, type SearchResultItem } from "./zotero.js";
+import { ZoteroConnectorClient } from "./zoteroConnector.js";
+import { ZoteroWriteClient, manualInputToDraft } from "./zoteroWrite.js";
 import { parseNaturalLanguageIntent, normalizeForMatch, tokenizeClaim } from "./queryUtils.js";
 import { debugLog } from "./logger.js";
 import packageJson from "../package.json" with { type: "json" };
@@ -14,6 +16,8 @@ const server = new McpServer({
 });
 
 const repo = new ZoteroRepository();
+const connector = new ZoteroConnectorClient();
+const writer = new ZoteroWriteClient();
 type CitationStyle = "apa" | "gbt";
 
 function asJsonContent(data: unknown) {
@@ -97,6 +101,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
         reject(error);
       });
   });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function formatApaAuthor(name: string): string {
@@ -573,6 +581,748 @@ server.registerTool(
 );
 
 server.registerTool(
+  "import_pdf",
+  {
+    description:
+      "Import a local PDF into the running Zotero desktop app through the Connector write API (always local, port 23119 — never the cloud sync API at api.zotero.org). Zotero will auto-recognize metadata and create a parent item when possible. With collectionKey set, the PDF is filed via /connector/updateSession (official protocol — works even if recognition fails); falls back to addToCollection after recognition if the connector path can't resolve the collection name.",
+    inputSchema: {
+      pdfPath: z.string().min(1).describe("Absolute path to a local PDF file."),
+      title: z.string().min(1).optional().describe("Optional title to send as connector metadata."),
+      expectedTitle: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional title to poll for after Zotero recognizes the imported PDF."),
+      expectedDoi: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional DOI to poll for after Zotero recognizes the imported PDF."),
+      recognitionWaitSeconds: z
+        .number()
+        .int()
+        .min(0)
+        .max(180)
+        .default(45)
+        .describe("How long to poll Zotero for the recognized parent item after import."),
+      collectionKey: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Optional Zotero collection key (e.g. 'CEPESSD5' from list_collections) to file the PDF under. Resolution: collectionKey → local API name → connector treeViewID match. Filed via /connector/updateSession so the standalone attachment lands in the right folder even if recognition fails; falls back to addToCollection on the recognized parent if the connector path can't resolve the name."
+        ),
+      autoDetectDoi: z
+        .boolean()
+        .default(true)
+        .describe("When true (default) and expectedDoi is not given, scan the first 2 pages of the PDF for a DOI and use it as the recognition query — much higher hit rate than searching by filename."),
+      force: z
+        .boolean()
+        .default(false)
+        .describe("When false (default) and a DOI is detected (via expectedDoi or auto-detect), check the library for an existing item with the same DOI BEFORE importing — if found, skip the import and return the existing item. Set true to bypass the check.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async ({ pdfPath, title, expectedTitle, expectedDoi, recognitionWaitSeconds, collectionKey, autoDetectDoi, force }) => {
+    try {
+      // PRE-IMPORT: auto-detect DOI from the PDF if caller didn't supply one. Substantially
+      // boosts the recognition poll hit rate, since the default confirmQuery is just the file name.
+      let detectedDoi: string | null = null;
+      let doiCandidates: string[] = [];
+      if (!expectedDoi && autoDetectDoi) {
+        try {
+          const extracted = await extractDoiFromPdf(pdfPath);
+          detectedDoi = extracted.doi;
+          doiCandidates = extracted.candidates;
+        } catch (extractErr) {
+          debugLog("import_pdf", "extractDoiFromPdf failed", { pdfPath, extractErr });
+        }
+      }
+      const effectiveDoi = expectedDoi || detectedDoi;
+
+      // PRE-IMPORT: DOI-based dedup. If we know the DOI and force=false, look up the library
+      // before any write so we don't pollute it with duplicate parent items.
+      let dedup: {
+        attempted: boolean;
+        doi: string | null;
+        hits: number;
+        existingItem: { itemKey: string; title: string | null } | null;
+        skippedImport: boolean;
+      } = { attempted: false, doi: null, hits: 0, existingItem: null, skippedImport: false };
+      if (effectiveDoi && !force) {
+        try {
+          const hits = await repo.searchByDoi(effectiveDoi, 5);
+          dedup = {
+            attempted: true,
+            doi: effectiveDoi,
+            hits: hits.length,
+            existingItem: hits[0]
+              ? { itemKey: hits[0].itemKey, title: hits[0].title }
+              : null,
+            skippedImport: hits.length > 0
+          };
+          if (hits.length > 0) {
+            const skipResult = {
+              pdfPath,
+              importResult: null,
+              sessionID: null,
+              doiDetection: {
+                expectedDoi: expectedDoi ?? null,
+                detectedDoi,
+                doiCandidates,
+                effectiveDoi
+              },
+              dedup,
+              confirmation: null,
+              collectionAssignment: null,
+              collectionResolution: null,
+              note:
+                `An item with DOI ${effectiveDoi} already exists in the library (itemKey=${hits[0].itemKey}). ` +
+                "Import skipped to avoid duplicates. Pass force=true to import anyway, or use add_to_collection on the existing item if you only wanted to file it."
+            };
+            return { content: asJsonContent(skipResult), structuredContent: skipResult };
+          }
+        } catch (dedupErr) {
+          debugLog("import_pdf", "dedup searchByDoi failed", { effectiveDoi, dedupErr });
+          dedup = { attempted: true, doi: effectiveDoi, hits: 0, existingItem: null, skippedImport: false };
+        }
+      }
+
+      const importResult = await connector.importStandalonePdf(pdfPath, { title });
+      const sessionID = importResult.metadata.sessionID;
+      const confirmQuery = effectiveDoi || expectedTitle || title;
+      const effectiveWait =
+        collectionKey && recognitionWaitSeconds === 0 ? 45 : recognitionWaitSeconds;
+
+      // PRIMARY PATH: when a collectionKey is given, use /connector/updateSession to file
+      // the saved session into the target collection. This is the official protocol and
+      // it works EVEN IF Zotero fails to recognize the PDF — the standalone attachment
+      // itself lands in the right place. Resolution: collectionKey (web-API style, e.g.
+      // "CEPESSD5") → look up its name via local API → match against connector targets
+      // (treeViewID, e.g. "C5") by name.
+      let collectionAssignment: {
+        requestedCollectionKey: string;
+        path: "updateSession" | "addToCollection" | "skipped" | "failed";
+        treeViewId?: string;
+        assignedItemKey?: string | null;
+        matchedCount?: number;
+        changed?: boolean;
+        reason: string;
+      } | null = null;
+
+      let updateSessionDone = false;
+      let resolvedTreeId: string | null = null;
+      let resolvedCollectionName: string | null = null;
+      let nameMatchCount = 0;
+
+      if (collectionKey) {
+        try {
+          const collections = await repo.listCollections();
+          const targetCol = collections.find((c) => c.key === collectionKey);
+          if (!targetCol) {
+            collectionAssignment = {
+              requestedCollectionKey: collectionKey,
+              path: "failed",
+              reason: `Collection key '${collectionKey}' not found via local API. Use list_collections to find the right key.`
+            };
+          } else {
+            resolvedCollectionName = targetCol.name;
+            const selected = await connector.getSelectedCollection();
+            const candidates = selected.targets.filter(
+              (t) => t.id.startsWith("C") && t.name === targetCol.name
+            );
+            nameMatchCount = candidates.length;
+            if (candidates.length >= 1) {
+              resolvedTreeId = candidates[0].id;
+              try {
+                await connector.updateSession(sessionID, { target: resolvedTreeId });
+                updateSessionDone = true;
+                collectionAssignment = {
+                  requestedCollectionKey: collectionKey,
+                  path: "updateSession",
+                  treeViewId: resolvedTreeId,
+                  matchedCount: nameMatchCount,
+                  reason:
+                    nameMatchCount > 1
+                      ? `Multiple connector targets named '${targetCol.name}' (${nameMatchCount}); used first match. Verify the PDF landed in the intended folder.`
+                      : `Filed via /connector/updateSession; works even if recognition fails.`
+                };
+              } catch (updateErr) {
+                collectionAssignment = {
+                  requestedCollectionKey: collectionKey,
+                  path: "failed",
+                  treeViewId: resolvedTreeId,
+                  reason: `updateSession failed: ${
+                    updateErr instanceof Error ? updateErr.message : String(updateErr)
+                  }. Will try addToCollection fallback after recognition.`
+                };
+              }
+            } else {
+              collectionAssignment = {
+                requestedCollectionKey: collectionKey,
+                path: "failed",
+                matchedCount: 0,
+                reason: `No connector target matches collection name '${targetCol.name}'. Will try addToCollection fallback after recognition.`
+              };
+            }
+          }
+        } catch (resolveErr) {
+          collectionAssignment = {
+            requestedCollectionKey: collectionKey,
+            path: "failed",
+            reason: `Failed to resolve collectionKey: ${
+              resolveErr instanceof Error ? resolveErr.message : String(resolveErr)
+            }. Will try addToCollection fallback after recognition.`
+          };
+        }
+      } else {
+        collectionAssignment = null;
+      }
+
+      // Always poll for recognition so the caller knows what got imported.
+      let recognized: SearchResultItem[] = [];
+      if (confirmQuery && effectiveWait > 0) {
+        const deadline = Date.now() + effectiveWait * 1000;
+        while (Date.now() <= deadline) {
+          recognized = (await repo.searchItemsSmart(confirmQuery, 10, 0, {})).filter(
+            (item) => item.itemType !== "attachment"
+          );
+          if (recognized.length > 0) {
+            break;
+          }
+          await sleep(5000);
+        }
+      }
+
+      // FALLBACK PATH: updateSession did NOT happen and we got a recognized parent item.
+      // Use the web-style addToCollection to file it manually.
+      if (collectionKey && !updateSessionDone && recognized.length > 0) {
+        const target = recognized[0];
+        try {
+          const moveResult = await writer.addToCollection(target.itemKey, collectionKey);
+          collectionAssignment = {
+            requestedCollectionKey: collectionKey,
+            path: "addToCollection",
+            assignedItemKey: moveResult.itemKey,
+            changed: moveResult.changed,
+            reason:
+              (collectionAssignment?.reason ? collectionAssignment.reason + " " : "") +
+              (moveResult.changed
+                ? "Fell back to addToCollection — filed the recognized parent item."
+                : "Recognized parent item was already in the collection.")
+          };
+        } catch (assignError) {
+          collectionAssignment = {
+            requestedCollectionKey: collectionKey,
+            path: "failed",
+            assignedItemKey: target.itemKey,
+            reason:
+              (collectionAssignment?.reason ? collectionAssignment.reason + " " : "") +
+              `addToCollection also failed: ${
+                assignError instanceof Error ? assignError.message : String(assignError)
+              }`
+          };
+        }
+      }
+
+      // updateSession succeeded but recognition failed — PDF is in the collection as a
+      // standalone attachment; just note it for the caller.
+      if (collectionKey && updateSessionDone && recognized.length === 0) {
+        collectionAssignment = {
+          requestedCollectionKey: collectionKey,
+          path: "updateSession",
+          treeViewId: resolvedTreeId ?? undefined,
+          reason:
+            (collectionAssignment?.reason ? collectionAssignment.reason + " " : "") +
+            "PDF is filed in the collection as a standalone attachment (recognition didn't complete in the wait window)."
+        };
+      }
+
+      const result = {
+        pdfPath,
+        importResult,
+        sessionID,
+        doiDetection: {
+          expectedDoi: expectedDoi ?? null,
+          detectedDoi,
+          doiCandidates,
+          effectiveDoi
+        },
+        dedup,
+        confirmation: {
+          query: confirmQuery ?? null,
+          waitSeconds: effectiveWait,
+          recognizedCount: recognized.length,
+          recognizedItems: recognized.slice(0, 5)
+        },
+        collectionAssignment,
+        collectionResolution: collectionKey
+          ? {
+              requestedCollectionKey: collectionKey,
+              resolvedCollectionName,
+              resolvedTreeId,
+              nameMatchCount
+            }
+          : null
+      };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "import_pdf");
+    }
+  }
+);
+
+server.registerTool(
+  "get_annotations",
+  {
+    description:
+      "Get Zotero PDF annotations (highlights, notes, image regions, ink) for a parent item OR an attachment. If itemKey is a paper, the tool walks its PDF attachments and aggregates all annotations across them. Returns annotation type, text, comment, color, page label, and tags. Requires local API (annotation fields are local-only).",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Parent bibliographic item key OR a PDF attachment key.")
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey }) => {
+    try {
+      const annotations = await repo.listAnnotations(itemKey);
+      const result = { itemKey, returned: annotations.length, annotations };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "get_annotations");
+    }
+  }
+);
+
+server.registerTool(
+  "search_by_doi",
+  {
+    description:
+      "Find existing Zotero items by exact DOI (filtered against the DOI field; prefixes like 'https://doi.org/' are stripped). Use before add_by_doi / import_pdf to avoid duplicates.",
+    inputSchema: {
+      doi: z.string().min(1).describe("DOI string, with or without the doi.org prefix."),
+      limit: z.number().int().min(1).max(20).default(5)
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ doi, limit }) => {
+    try {
+      const hits = await repo.searchByDoi(doi, limit);
+      const result = { doi, returned: hits.length, hits };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "search_by_doi");
+    }
+  }
+);
+
+server.registerTool(
+  "add_by_doi",
+  {
+    description:
+      "Create a bibliographic item from a DOI: fetches Crossref metadata, maps to Zotero itemType, POSTs to the local API. Optionally files into a collection (collectionKey). Default behavior: skip if a library item already has this DOI (set force=true to bypass). Local API only — never touches api.zotero.org.",
+    inputSchema: {
+      doi: z.string().min(1).describe("DOI string, with or without the doi.org prefix."),
+      collectionKey: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional Zotero collection key (e.g. 'CEPESSD5') to file the created item under."),
+      force: z
+        .boolean()
+        .default(false)
+        .describe("When false (default), abort with the existing item if the DOI is already in the library. Set true to create a duplicate anyway.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true
+    }
+  },
+  async ({ doi, collectionKey, force }) => {
+    try {
+      let dedup: {
+        attempted: boolean;
+        hits: number;
+        existingItem: { itemKey: string; title: string | null } | null;
+        skipped: boolean;
+      } = { attempted: false, hits: 0, existingItem: null, skipped: false };
+      if (!force) {
+        const hits = await repo.searchByDoi(doi, 5);
+        dedup = {
+          attempted: true,
+          hits: hits.length,
+          existingItem: hits[0] ? { itemKey: hits[0].itemKey, title: hits[0].title } : null,
+          skipped: hits.length > 0
+        };
+        if (hits.length > 0) {
+          const result = {
+            doi,
+            collectionKey: collectionKey ?? null,
+            dedup,
+            created: null,
+            note: `An item with DOI ${doi} already exists (itemKey=${hits[0].itemKey}). Use force=true to create a duplicate.`
+          };
+          return { content: asJsonContent(result), structuredContent: result };
+        }
+      }
+      const created = await writer.addByDoi(doi, collectionKey);
+      const result = { doi, collectionKey: collectionKey ?? null, dedup, created };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "add_by_doi");
+    }
+  }
+);
+
+server.registerTool(
+  "add_to_collection",
+  {
+    description:
+      "Add an existing bibliographic item to a collection (PATCH the item's `collections` field via the local API). If the item is already in the collection, returns changed=false.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing bibliographic item key."),
+      collectionKey: z.string().min(1).describe("Target collection key (from list_collections).")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, collectionKey }) => {
+    try {
+      const result = await writer.addToCollection(itemKey, collectionKey);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "add_to_collection");
+    }
+  }
+);
+
+server.registerTool(
+  "remove_from_collection",
+  {
+    description:
+      "Remove an existing bibliographic item from a collection (PATCH the item's `collections` field via the local API). If the item is not in the collection, returns changed=false.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing bibliographic item key."),
+      collectionKey: z.string().min(1).describe("Collection key to remove from.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, collectionKey }) => {
+    try {
+      const result = await writer.removeFromCollection(itemKey, collectionKey);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "remove_from_collection");
+    }
+  }
+);
+
+server.registerTool(
+  "create_collection",
+  {
+    description:
+      "Create a new Zotero collection (folder). Pass parentCollection (a collection key) to create a nested sub-folder. Returns the new collection's key.",
+    inputSchema: {
+      name: z.string().min(1).describe("Collection name."),
+      parentCollection: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional parent collection key for nesting.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async ({ name, parentCollection }) => {
+    try {
+      const result = await writer.createCollection(name, parentCollection);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "create_collection");
+    }
+  }
+);
+
+server.registerTool(
+  "update_item",
+  {
+    description:
+      "PATCH arbitrary fields on a bibliographic item via the local API. Sends If-Unmodified-Since-Version to detect concurrent edits. Pass only the fields you want to change in `patch`.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing bibliographic item key."),
+      patch: z
+        .record(z.string(), z.unknown())
+        .describe("Object with fields to update (e.g. { title: '...', abstractNote: '...' }).")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, patch }) => {
+    try {
+      const result = await writer.updateItem(itemKey, patch);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "update_item");
+    }
+  }
+);
+
+server.registerTool(
+  "delete_item",
+  {
+    description:
+      "DELETE a Zotero item via the local API. Requires confirm=true as a safety lock — destructive, not reversible from this tool.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing item key to delete."),
+      confirm: z
+        .boolean()
+        .describe("Must be set to true to actually delete; safety lock against accidental deletion.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, confirm }) => {
+    try {
+      if (!confirm) {
+        const result = {
+          itemKey,
+          deleted: false,
+          status: 0,
+          note: "delete_item requires confirm=true. Aborted to prevent accidental deletion."
+        };
+        return { content: asJsonContent(result), structuredContent: result };
+      }
+      const result = await writer.deleteItem(itemKey);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "delete_item");
+    }
+  }
+);
+
+server.registerTool(
+  "add_note_to_item",
+  {
+    description:
+      "Create a child note attached to a bibliographic item. note is HTML (Zotero stores notes as HTML). Optionally add tags.",
+    inputSchema: {
+      parentItemKey: z.string().min(1).describe("Parent bibliographic item key."),
+      noteHtml: z.string().min(1).describe("Note content as HTML (Zotero stores notes as HTML)."),
+      tags: z.array(z.string().min(1)).optional().describe("Optional tags to attach to the note.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async ({ parentItemKey, noteHtml, tags }) => {
+    try {
+      const result = await writer.addNoteToItem(parentItemKey, noteHtml, tags);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "add_note_to_item");
+    }
+  }
+);
+
+server.registerTool(
+  "attach_url",
+  {
+    description:
+      "Create a linked-URL child attachment on a bibliographic item (e.g. publisher page, supplemental site). Not a file upload — just a stored URL with a label.",
+    inputSchema: {
+      parentItemKey: z.string().min(1).describe("Parent bibliographic item key."),
+      url: z.string().min(1).describe("URL to attach."),
+      title: z.string().min(1).describe("Display title for the attachment."),
+      accessDate: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional access date (ISO format, e.g. 2026-06-11).")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async ({ parentItemKey, url, title, accessDate }) => {
+    try {
+      const result = await writer.attachUrl(parentItemKey, url, title, accessDate);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "attach_url");
+    }
+  }
+);
+
+server.registerTool(
+  "add_tag",
+  {
+    description: "Add a tag to a Zotero item (PATCH `tags` field). Returns changed=false if the tag is already present.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing item key."),
+      tag: z.string().min(1).describe("Tag string to add.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, tag }) => {
+    try {
+      const result = await writer.addTag(itemKey, tag);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "add_tag");
+    }
+  }
+);
+
+server.registerTool(
+  "remove_tag",
+  {
+    description: "Remove a tag from a Zotero item (PATCH `tags` field). Returns changed=false if the tag isn't present.",
+    inputSchema: {
+      itemKey: z.string().min(1).describe("Existing item key."),
+      tag: z.string().min(1).describe("Tag string to remove.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ itemKey, tag }) => {
+    try {
+      const result = await writer.removeTag(itemKey, tag);
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "remove_tag");
+    }
+  }
+);
+
+server.registerTool(
+  "add_item_manual",
+  {
+    description:
+      "Create a bibliographic item from explicit field values (no Crossref / no DOI required). Use for Chinese papers, government docs, books without DOI, working papers, etc. Standard Zotero itemTypes: journalArticle, book, bookSection, conferencePaper, report, thesis, webpage, document, etc.",
+    inputSchema: {
+      itemType: z.string().min(1).describe("Zotero itemType (e.g. journalArticle, book, report)."),
+      title: z.string().min(1),
+      creators: z
+        .array(
+          z.object({
+            creatorType: z.string().optional().describe("Default 'author'."),
+            firstName: z.string().optional(),
+            lastName: z.string().optional(),
+            name: z.string().optional().describe("Single-field name (for institutions etc.)")
+          })
+        )
+        .optional(),
+      date: z.string().optional(),
+      publicationTitle: z.string().optional(),
+      journalAbbreviation: z.string().optional(),
+      volume: z.string().optional(),
+      issue: z.string().optional(),
+      pages: z.string().optional(),
+      publisher: z.string().optional(),
+      place: z.string().optional(),
+      DOI: z.string().optional(),
+      url: z.string().optional(),
+      ISSN: z.string().optional(),
+      ISBN: z.string().optional(),
+      abstractNote: z.string().optional(),
+      language: z.string().optional(),
+      series: z.string().optional(),
+      edition: z.string().optional(),
+      bookTitle: z.string().optional(),
+      proceedingsTitle: z.string().optional(),
+      conferenceName: z.string().optional(),
+      institution: z.string().optional(),
+      reportNumber: z.string().optional(),
+      reportType: z.string().optional(),
+      thesisType: z.string().optional(),
+      university: z.string().optional(),
+      extra: z.string().optional(),
+      collectionKey: z.string().optional().describe("Optional collection to file the new item into."),
+      tags: z.array(z.string().min(1)).optional(),
+      extraFields: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .describe("Other Zotero fields not enumerated above.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    }
+  },
+  async (input) => {
+    try {
+      const draft = manualInputToDraft(input);
+      const writeResult = await writer.createItemRaw(draft);
+      const created = writeResult.successful["0"];
+      const result = {
+        itemType: input.itemType,
+        title: input.title,
+        collectionKey: input.collectionKey ?? null,
+        createdItemKey: created?.key ?? null,
+        rawWriteResult: writeResult
+      };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "add_item_manual");
+    }
+  }
+);
+
+server.registerTool(
   "list_collections",
   {
     description: "List Zotero collections (folders) with parent relationships.",
@@ -745,6 +1495,69 @@ server.registerTool(
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
       throw withActionableError(error, "export_citations");
+    }
+  }
+);
+
+server.registerTool(
+  "list_items_missing_pdf",
+  {
+    description:
+      "Scan a Zotero collection and list top-level items that have NO PDF attachment. Use this to build a 'need PDF' / CRS document-request worklist.",
+    inputSchema: {
+      collectionKey: z.string().min(1).describe("Collection key from list_collections."),
+      limit: z.number().int().min(1).max(2000).default(500).describe("Max items to scan."),
+      concurrency: z.number().int().min(1).max(10).default(5)
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ collectionKey, limit, concurrency }) => {
+    try {
+      const items = await repo.listItems(collectionKey, limit, 0);
+      const missing: Array<{
+        itemKey: string;
+        title: string;
+        itemType: string;
+        date: string | null;
+        creators: string[];
+      }> = [];
+      let scanned = 0;
+      await mapWithConcurrency(items, concurrency, async (item) => {
+        scanned += 1;
+        try {
+          const pdfs = await repo.listPdfAttachments(item.itemKey);
+          if (pdfs.length === 0) {
+            missing.push({
+              itemKey: item.itemKey,
+              title: item.title,
+              itemType: item.itemType,
+              date: item.date,
+              creators: item.creators
+            });
+          }
+        } catch (error) {
+          debugLog("list_items_missing_pdf", "child fetch failed", {
+            itemKey: item.itemKey,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      });
+      missing.sort((a, b) => (a.creators[0] || "").localeCompare(b.creators[0] || ""));
+      const result = {
+        collectionKey,
+        scanned,
+        totalInCollection: items.length,
+        missingCount: missing.length,
+        missing
+      };
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "list_items_missing_pdf");
     }
   }
 );

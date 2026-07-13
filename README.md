@@ -1,6 +1,6 @@
 ﻿# zotero-local-mcp
 
-A local read-only MCP server for Zotero collections and PDF page reading.
+A local-first MCP server for Zotero collections, PDF page reading, and safe PDF import through Zotero Connector.
 
 ## Versioning
 
@@ -24,6 +24,7 @@ A local read-only MCP server for Zotero collections and PDF page reading.
 - `list_pdf_attachments`: list PDF attachments for an item
 - `read_pdf_pages`: read text from specific pages directly from local PDF files (no `.txt` file output)
 - `find_claim_evidence`: input a claim, get ranked papers with deduplicated page-level PDF evidence snippets and formatted citations
+- `import_pdf`: import a local PDF into Zotero through the Connector write API and optionally wait for metadata recognition
 
 ## Prerequisites
 
@@ -110,7 +111,8 @@ See `mcp.client.example.json`.
 
 ## Notes
 
-- This server is read-only by design.
+- Read operations use Zotero's local `/api` endpoint or SQLite fallback.
+- PDF import uses Zotero Connector's write endpoint `/connector/saveStandaloneAttachment`; it does not edit `zotero.sqlite` directly.
 - API-first mode: the server auto-detects local Zotero API endpoint from common candidates:
   - `http://127.0.0.1:23119/api`
   - `http://localhost:23119/api`
@@ -132,8 +134,10 @@ See `mcp.client.example.json`.
 - Slow calls:
   - Reduce `maxPdfCandidates`, `pagesPerPdf`, and `pdfConcurrency` in `find_claim_evidence`.
   - For very large attachments, increase `MCP_MAX_PDF_MB` only when necessary.
-- Write/delete not working:
-  - This MCP is read-only by design. Local Zotero API may also reject write methods.
+- PDF import not working:
+  - Keep Zotero open.
+  - In Zotero preferences, allow other applications on this computer to communicate with Zotero.
+  - Confirm `http://127.0.0.1:23119/connector/ping` returns "Zotero is running".
 
 ## Recommended workflow for argument-to-paper retrieval
 

@@ -43,3 +43,7 @@ The format is inspired by Keep a Changelog and follows semantic versioning where
 - Added request timeout handling for local API calls.
 - Tightened PDF attachment detection logic to reduce false positives.
 - PDF loading task cleanup to reduce resource pressure in repeated calls.
+# Unreleased
+
+- Added `import_pdf` MCP tool for importing local PDFs through Zotero Connector's `/connector/saveStandaloneAttachment` endpoint.
+- Added `ZoteroConnectorClient` with PDF validation and connector availability detection.

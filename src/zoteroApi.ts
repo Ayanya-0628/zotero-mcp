@@ -26,7 +26,35 @@ type ApiItem = {
     parentItem?: string;
     contentType?: string;
     path?: string;
+    DOI?: string;
+    extra?: string;
+    annotationType?: string;
+    annotationText?: string;
+    annotationComment?: string;
+    annotationColor?: string;
+    annotationPageLabel?: string;
+    annotationSortIndex?: string;
   };
+};
+
+export type ApiAnnotationResult = {
+  itemKey: string;
+  parentItemKey: string | null;
+  annotationType: string;
+  annotationText: string | null;
+  annotationComment: string | null;
+  annotationColor: string | null;
+  annotationPageLabel: string | null;
+  tags: string[];
+};
+
+export type ApiSearchByDoiResult = {
+  itemKey: string;
+  itemType: string;
+  title: string | null;
+  doi: string | null;
+  date: string | null;
+  creators: string[];
 };
 
 const DEFAULT_CANDIDATES = [
@@ -365,6 +393,62 @@ export class ZoteroApiClient {
         contentType: r.data?.contentType || null,
         path: r.data?.path || null
       }));
+  }
+
+  async listAnnotations(parentKey: string): Promise<ApiAnnotationResult[]> {
+    const base = await this.getBaseUrl();
+    if (!base) {
+      throw new Error("Zotero local API not available.");
+    }
+    // /items/<key>/children does NOT return annotations (only notes + attachments).
+    // Use the items endpoint with itemType=annotation filter + parentItem filter.
+    const rows = await fetchJson<ApiItem[]>(
+      `${base}/users/0/items?itemType=annotation&parentItem=${encodeURIComponent(parentKey)}&limit=500&format=json`
+    );
+    return rows
+      .map((r) => ({
+        itemKey: r.key,
+        parentItemKey: r.data?.parentItem || null,
+        annotationType: r.data?.annotationType || "unknown",
+        annotationText: r.data?.annotationText || null,
+        annotationComment: r.data?.annotationComment || null,
+        annotationColor: r.data?.annotationColor || null,
+        annotationPageLabel: r.data?.annotationPageLabel || null,
+        tags: (r.data?.tags || []).map((t) => t.tag || "").filter(Boolean)
+      }));
+  }
+
+  async searchByDoi(doi: string, limit = 5): Promise<ApiSearchByDoiResult[]> {
+    const base = await this.getBaseUrl();
+    if (!base) {
+      throw new Error("Zotero local API not available.");
+    }
+    const cleanDoi = doi.trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").toLowerCase();
+    const rows = await fetchJson<ApiItem[]>(
+      `${base}/users/0/items?q=${encodeURIComponent(cleanDoi)}&qmode=everything&limit=${encodeURIComponent(
+        String(limit * 4)
+      )}`
+    );
+    const matches = rows.filter((r) => {
+      if (r.data?.itemType === "attachment" || r.data?.itemType === "note" || r.data?.itemType === "annotation") {
+        return false;
+      }
+      const fieldDoi = (r.data?.DOI || "").toLowerCase();
+      if (fieldDoi === cleanDoi) return true;
+      const extra = (r.data?.extra || "").toLowerCase();
+      if (extra.includes(`doi: ${cleanDoi}`) || extra.includes(`doi:${cleanDoi}`)) return true;
+      return false;
+    });
+    return matches.slice(0, limit).map((r) => ({
+      itemKey: r.key,
+      itemType: r.data?.itemType || "unknown",
+      title: r.data?.title || null,
+      doi: r.data?.DOI || null,
+      date: r.data?.date || null,
+      creators: (r.data?.creators || [])
+        .map((c) => `${c.firstName || ""} ${c.lastName || c.name || ""}`.trim())
+        .filter(Boolean)
+    }));
   }
 
   async getAttachmentByKey(attachmentKey: string): Promise<ApiAttachmentResult> {

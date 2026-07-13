@@ -82,3 +82,64 @@ export async function readPdfPages(
     await loadingTask.destroy();
   }
 }
+
+const DOI_REGEX = /\b10\.\d{4,9}\/[-._;()/:A-Z0-9]+/gi;
+const DOI_TRAILING_PUNCT = /[.,;:)\]>}]+$/;
+
+function normalizeExtractedDoi(raw: string): string {
+  return raw.replace(DOI_TRAILING_PUNCT, "").toLowerCase();
+}
+
+export type DoiExtractResult = {
+  doi: string | null;
+  candidates: string[];
+  pagesScanned: number;
+};
+
+/**
+ * Scan the first few pages of a PDF for a DOI. Returns the first plausible match
+ * (most papers print the DOI on page 1) plus the full candidate list for diagnostics.
+ */
+export async function extractDoiFromPdf(
+  filePath: string,
+  maxPages = 2,
+  maxCharsPerPage = 8000
+): Promise<DoiExtractResult> {
+  const stat = await fs.stat(filePath);
+  const maxBytes = resolveMaxPdfBytes();
+  if (stat.size > maxBytes) {
+    return { doi: null, candidates: [], pagesScanned: 0 };
+  }
+  const raw = await fs.readFile(filePath);
+  const data = new Uint8Array(raw);
+  const loadingTask = getDocument({ data });
+  const candidates: string[] = [];
+  let pagesScanned = 0;
+  try {
+    const doc = await loadingTask.promise;
+    const pagesToRead = Math.min(maxPages, doc.numPages);
+    for (let pageNum = 1; pageNum <= pagesToRead; pageNum += 1) {
+      const page = await doc.getPage(pageNum);
+      const textContent = await page.getTextContent();
+      const text = cleanText(
+        textContent.items.map((item) => ("str" in item ? item.str : "")).join(" ")
+      ).slice(0, maxCharsPerPage);
+      pagesScanned += 1;
+      const matches = text.match(DOI_REGEX);
+      if (matches) {
+        for (const m of matches) {
+          const cleaned = normalizeExtractedDoi(m);
+          if (cleaned && !candidates.includes(cleaned)) {
+            candidates.push(cleaned);
+          }
+        }
+      }
+      if (candidates.length > 0) {
+        break;
+      }
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+  return { doi: candidates[0] ?? null, candidates, pagesScanned };
+}

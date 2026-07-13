@@ -3,3 +3,6 @@ dist/
 *.log
 .env
 .tmp-*/
+.git.disabled_*/
+*.bak
+*.bak_*

@@ -1,0 +1,17 @@
+{
+  "addons": {
+    "zotero-write-endpoint@claude.local": {
+      "updates": [
+        {
+          "version": "1.0.5",
+          "update_link": "https://github.com/Ayanya-0628/zotero-mcp/releases/download/plugin-latest/zotero-write-endpoint.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

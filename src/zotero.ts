@@ -119,7 +119,29 @@ type ZoteroApiClientLike = Pick<
   | "searchNotes"
   | "listPdfAttachments"
   | "getAttachmentByKey"
+  | "listAnnotations"
+  | "searchByDoi"
 >;
+
+export type Annotation = {
+  itemKey: string;
+  parentItemKey: string | null;
+  annotationType: string;
+  annotationText: string | null;
+  annotationComment: string | null;
+  annotationColor: string | null;
+  annotationPageLabel: string | null;
+  tags: string[];
+};
+
+export type DoiHit = {
+  itemKey: string;
+  itemType: string;
+  title: string | null;
+  doi: string | null;
+  date: string | null;
+  creators: string[];
+};
 
 function defaultZoteroDataDir(): string {
   const home = process.env.USERPROFILE ?? process.env.HOME;
@@ -137,7 +159,8 @@ export function resolveZoteroPaths() {
 }
 
 function openDbReadonly(dbPath: string): SqliteDb {
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 10000 });
+  db.pragma("busy_timeout = 10000");
   db.pragma("query_only = ON");
   return db;
 }
@@ -633,6 +656,48 @@ export class ZoteroRepository {
     } finally {
       db.close();
     }
+  }
+
+  async listAnnotations(itemKey: string): Promise<Annotation[]> {
+    if (!(await this.api.isAvailable())) {
+      throw new Error(
+        "Zotero local API not available. listAnnotations requires the local API (annotation fields are not in the SQLite schema this server queries)."
+      );
+    }
+    // itemKey may be either an attachment (direct parent of annotations) or a paper.
+    // Try attachment first; on empty result, fall through to listing PDF attachments and collecting their annotations.
+    const direct = await this.api.listAnnotations(itemKey);
+    if (direct.length > 0) {
+      return direct;
+    }
+    let attachments: Array<{ attachmentKey: string }> = [];
+    try {
+      attachments = await this.api.listPdfAttachments(itemKey);
+    } catch {
+      return [];
+    }
+    if (attachments.length === 0) {
+      return [];
+    }
+    const all: Annotation[] = [];
+    for (const att of attachments) {
+      try {
+        const rows = await this.api.listAnnotations(att.attachmentKey);
+        all.push(...rows);
+      } catch (error) {
+        debugLog("annotations", "failed to list annotations for attachment", { attachmentKey: att.attachmentKey, error });
+      }
+    }
+    return all;
+  }
+
+  async searchByDoi(doi: string, limit = 5): Promise<DoiHit[]> {
+    if (!(await this.api.isAvailable())) {
+      throw new Error(
+        "Zotero local API not available. searchByDoi requires the local API to filter the DOI field."
+      );
+    }
+    return this.api.searchByDoi(doi, limit);
   }
 
   async getNotes(parentItemKey?: string, limit = 100): Promise<ChildItem[]> {
