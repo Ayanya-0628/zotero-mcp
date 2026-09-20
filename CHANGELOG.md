@@ -47,6 +47,21 @@ The format is inspired by Keep a Changelog and follows semantic versioning where
 
 ### Added
 
+- `attach_file` imports a PDF under an explicit existing parent, verifies the
+  stored SHA-256 and reuses identical managed attachments on concurrent retries.
+- Companion 1.1.0 requires a generated per-installation token for every endpoint
+  except `version`; clients pass `ZOTERO_WRITE_TOKEN`. Upgrade both components.
+- `collection-membership` applies filing changes inside a Zotero transaction;
+  companion writes share a queue across connected MCP processes.
+
+### Fixed
+
+- Concurrent `add_to_collection` calls no longer overwrite other memberships.
+- Background item and collection saves pass `skipSelect`, avoiding automatic
+  selection changes while a user or another agent is working.
+
+### Previously added
+
 - **Write tools** backed by the *Zotero Write Endpoint* companion plugin (in-process
   `item.saveTx()`, Zotero 7/8/9): `add_by_doi`, `add_item_manual`, `update_item`,
   `delete_item`, `add_to_collection`, `remove_from_collection`, `create_collection`,

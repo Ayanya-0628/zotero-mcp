@@ -994,10 +994,16 @@ server.registerTool(
   "add_to_collection",
   {
     description:
-      "Add an existing bibliographic item to a collection (PATCH the item's `collections` field via the local API). If the item is already in the collection, returns changed=false.",
+      "Add an existing bibliographic item to a collection through an atomic local Zotero write. If the item is already in the collection, returns changed=false.",
     inputSchema: {
-      itemKey: z.string().min(1).describe("Existing bibliographic item key."),
-      collectionKey: z.string().min(1).describe("Target collection key (from list_collections).")
+      itemKey: z.string().regex(/^[A-Z0-9]{8}$/).describe("Existing eight-character Zotero item key."),
+      collectionKey: z.string().regex(/^[A-Z0-9]{8}$/).describe("Target eight-character collection key (from list_collections)."),
+      libraryID: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Optional explicit Zotero library ID. Omit for the personal library; never inferred from the Zotero UI.")
     },
     annotations: {
       readOnlyHint: false,
@@ -1006,9 +1012,9 @@ server.registerTool(
       openWorldHint: false
     }
   },
-  async ({ itemKey, collectionKey }) => {
+  async ({ itemKey, collectionKey, libraryID }) => {
     try {
-      const result = await writer.addToCollection(itemKey, collectionKey);
+      const result = await writer.addToCollection(itemKey, collectionKey, libraryID);
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
       throw withActionableError(error, "add_to_collection");
@@ -1020,10 +1026,16 @@ server.registerTool(
   "remove_from_collection",
   {
     description:
-      "Remove an existing bibliographic item from a collection (PATCH the item's `collections` field via the local API). If the item is not in the collection, returns changed=false.",
+      "Remove an existing bibliographic item from a collection through an atomic local Zotero write. If the item is not in the collection, returns changed=false.",
     inputSchema: {
-      itemKey: z.string().min(1).describe("Existing bibliographic item key."),
-      collectionKey: z.string().min(1).describe("Collection key to remove from.")
+      itemKey: z.string().regex(/^[A-Z0-9]{8}$/).describe("Existing eight-character Zotero item key."),
+      collectionKey: z.string().regex(/^[A-Z0-9]{8}$/).describe("Eight-character collection key to remove from."),
+      libraryID: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Optional explicit Zotero library ID. Omit for the personal library; never inferred from the Zotero UI.")
     },
     annotations: {
       readOnlyHint: false,
@@ -1032,9 +1044,9 @@ server.registerTool(
       openWorldHint: false
     }
   },
-  async ({ itemKey, collectionKey }) => {
+  async ({ itemKey, collectionKey, libraryID }) => {
     try {
-      const result = await writer.removeFromCollection(itemKey, collectionKey);
+      const result = await writer.removeFromCollection(itemKey, collectionKey, libraryID);
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
       throw withActionableError(error, "remove_from_collection");
@@ -1192,6 +1204,47 @@ server.registerTool(
       return { content: asJsonContent(result), structuredContent: result };
     } catch (error) {
       throw withActionableError(error, "attach_url");
+    }
+  }
+);
+
+server.registerTool(
+  "attach_file",
+  {
+    description:
+      "Attach an existing absolute local PDF to a bibliographic item through the local Zotero Write Endpoint. The client canonicalizes the path and verifies its SHA-256 before the write; omitting libraryID uses the personal library and never the current Zotero UI selection.",
+    inputSchema: {
+      parentItemKey: z
+        .string()
+        .regex(/^[A-Z0-9]{8}$/)
+        .describe("Eight-character Zotero key of the bibliographic parent item."),
+      filePath: z.string().min(1).describe("Absolute path to a local PDF file."),
+      title: z.string().min(1).optional().describe("Optional attachment title."),
+      expectedSha256: z
+        .string()
+        .regex(/^[a-fA-F0-9]{64}$/)
+        .optional()
+        .describe("Optional SHA-256 digest to verify against the local PDF before import."),
+      libraryID: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Optional explicit Zotero library ID. Omit for the personal library; never inferred from the Zotero UI.")
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  async ({ parentItemKey, filePath, title, expectedSha256, libraryID }) => {
+    try {
+      const result = await writer.attachFile({ parentItemKey, filePath, title, expectedSha256, libraryID });
+      return { content: asJsonContent(result), structuredContent: result };
+    } catch (error) {
+      throw withActionableError(error, "attach_file");
     }
   }
 );

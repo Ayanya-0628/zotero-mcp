@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Write Endpoint",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "description": "Local HTTP write API for Zotero: update item fields/creators, create items, add items by DOI/identifier, search. Runs in-process via Zotero.Server.Endpoints (safe saveTx). Companion write backend for the zotero-mcp server.",
   "author": "Ayanya-0628",
   "homepage_url": "https://github.com/Ayanya-0628/zotero-mcp",
