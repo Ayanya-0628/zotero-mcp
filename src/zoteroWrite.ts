@@ -1,4 +1,8 @@
 import { debugLog } from "./logger.js";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
+import path from "node:path";
 
 const DEFAULT_CANDIDATES = [
   "http://127.0.0.1:23119/api",
@@ -46,27 +50,54 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = REQU
 // ---------------------------------------------------------------------------
 const PLUGIN_WRITE_BASE = "http://127.0.0.1:23119/zotero-write";
 
+function getWriteToken(): string {
+  const token = process.env.ZOTERO_WRITE_TOKEN?.trim();
+  if (!token) {
+    throw new Error(
+      "ZOTERO_WRITE_TOKEN is required before using Zotero write tools. " +
+        "Set it to the token in Zotero's extensions.zotero.zoteroWriteEndpoint.token preference."
+    );
+  }
+  return token;
+}
+
+function redactWriteToken(value: unknown, token: string): string {
+  return String(value).split(token).join("[redacted]");
+}
+
 async function callWritePlugin(path: string, body: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+  const token = getWriteToken();
   let response: Response;
   try {
     response = await fetchWithTimeout(
       `${PLUGIN_WRITE_BASE}/${path}`,
-      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Zotero-Write-Token": token },
+        body: JSON.stringify(body)
+      },
       timeoutMs
     );
-  } catch (error) {
+  } catch {
     throw new Error(
       `Cannot reach the Zotero Write Endpoint plugin at ${PLUGIN_WRITE_BASE}/${path}. ` +
-        `Ensure Zotero is running and the 'Zotero Write Endpoint' plugin is installed & enabled. (${String(error)})`
+        "Ensure Zotero is running and the 'Zotero Write Endpoint' plugin is installed & enabled."
     );
   }
   const text = await response.text().catch(() => "");
   if (!response.ok) {
     let msg = text;
     try { msg = (JSON.parse(text) as { error?: string }).error || text; } catch { /* keep raw */ }
-    throw new Error(`Zotero Write Endpoint /${path} → HTTP ${response.status}: ${msg}`);
+    throw new Error(
+      `Zotero Write Endpoint /${path} → HTTP ${response.status}: ${redactWriteToken(msg, token)}`
+    );
   }
-  return text ? JSON.parse(text) : {};
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Zotero Write Endpoint /${path} returned invalid JSON.`);
+  }
 }
 
 // Adapt the plugin's { created: [keys] } into the legacy WriteCreateResult shape
@@ -257,6 +288,234 @@ export type WriteCreateResult = {
   failed: Record<string, { code: number; message: string }>;
 };
 
+const ZOTERO_KEY_PATTERN = /^[A-Z0-9]{8}$/;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
+const MAX_ATTACH_FILE_BYTES = 120 * 1024 * 1024;
+const ATTACH_FILE_TIMEOUT_MS = 120000;
+
+export type CollectionMembershipResult = {
+  libraryID: number;
+  itemKey: string;
+  collectionKey: string;
+  before: string[];
+  after: string[];
+  changed: boolean;
+};
+
+export type AttachFileInput = {
+  parentItemKey: string;
+  filePath: string;
+  title?: string;
+  expectedSha256?: string;
+  libraryID?: number;
+};
+
+export type AttachFileResult = {
+  libraryID: number;
+  parentItemKey: string;
+  attachmentKey: string;
+  sha256: string;
+  status: "created" | "reused";
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isZoteroKey(value: unknown): value is string {
+  return typeof value === "string" && ZOTERO_KEY_PATTERN.test(value);
+}
+
+function isPositiveLibraryID(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function assertZoteroKey(value: unknown, label: string): asserts value is string {
+  if (!isZoteroKey(value)) {
+    throw new Error(`${label} must be an eight-character uppercase alphanumeric Zotero key.`);
+  }
+}
+
+function validateOptionalLibraryID(libraryID: unknown): number | undefined {
+  if (libraryID === undefined) return undefined;
+  if (!isPositiveLibraryID(libraryID)) {
+    throw new Error("libraryID must be a positive integer when provided.");
+  }
+  return libraryID;
+}
+
+function validateExpectedSha256(expectedSha256: unknown): string | undefined {
+  if (expectedSha256 === undefined) return undefined;
+  if (typeof expectedSha256 !== "string" || !SHA256_PATTERN.test(expectedSha256)) {
+    throw new Error("expectedSha256 must be a 64-character SHA-256 hexadecimal digest when provided.");
+  }
+  return expectedSha256.toLowerCase();
+}
+
+async function calculatePdfSha256(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  let bytesRead = 0;
+  try {
+    for await (const chunk of createReadStream(filePath)) {
+      bytesRead += chunk.length;
+      if (bytesRead > MAX_ATTACH_FILE_BYTES) {
+        throw new Error("PDF file exceeds the 120 MiB limit.");
+      }
+      hash.update(chunk);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === "PDF file exceeds the 120 MiB limit.") {
+      throw error;
+    }
+    throw new Error("Unable to read filePath for SHA-256 validation.");
+  }
+  return hash.digest("hex");
+}
+
+async function canonicalPdfFile(
+  filePath: unknown,
+  expectedSha256: unknown
+): Promise<{ filePath: string; sha256: string }> {
+  if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
+    throw new Error("filePath must be an absolute local path.");
+  }
+  const expected = validateExpectedSha256(expectedSha256);
+
+  let canonicalPath: string;
+  try {
+    canonicalPath = await realpath(filePath);
+  } catch {
+    throw new Error("filePath must resolve to an existing local file.");
+  }
+
+  let fileStat: Awaited<ReturnType<typeof stat>>;
+  try {
+    fileStat = await stat(canonicalPath);
+  } catch {
+    throw new Error("filePath must resolve to an existing local file.");
+  }
+  if (!fileStat.isFile()) {
+    throw new Error("filePath must resolve to a regular local file.");
+  }
+  if (fileStat.size > MAX_ATTACH_FILE_BYTES) {
+    throw new Error("PDF file exceeds the 120 MiB limit.");
+  }
+
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(canonicalPath, "r");
+    const prefix = Buffer.alloc(5);
+    const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
+    if (bytesRead !== prefix.length || prefix.toString("ascii") !== "%PDF-") {
+      throw new Error("filePath does not begin with a PDF header (%PDF-).");
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === "filePath does not begin with a PDF header (%PDF-).") {
+      throw error;
+    }
+    throw new Error("Unable to read filePath for PDF validation.");
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+  }
+
+  const sha256 = await calculatePdfSha256(canonicalPath);
+  if (expected && expected !== sha256) {
+    throw new Error("filePath SHA-256 does not match expectedSha256.");
+  }
+  return { filePath: canonicalPath, sha256 };
+}
+
+function invalidAttachReceipt(reason: string): never {
+  throw new Error(`Zotero Write Endpoint returned an invalid attach-file receipt: ${reason}`);
+}
+
+function validateAttachFileReceipt(
+  value: unknown,
+  parentItemKey: string,
+  sha256: string,
+  libraryID: number | undefined
+): AttachFileResult {
+  if (!isRecord(value)) invalidAttachReceipt("response must be an object.");
+  if (!isPositiveLibraryID(value.libraryID)) {
+    invalidAttachReceipt("libraryID must be a positive integer.");
+  }
+  if (libraryID !== undefined && value.libraryID !== libraryID) {
+    invalidAttachReceipt("libraryID does not match the requested library.");
+  }
+  if (value.parentItemKey !== parentItemKey) {
+    invalidAttachReceipt("parentItemKey does not match the requested parent.");
+  }
+  if (!isZoteroKey(value.attachmentKey)) {
+    invalidAttachReceipt("attachmentKey is not a Zotero key.");
+  }
+  if (typeof value.sha256 !== "string" || !SHA256_PATTERN.test(value.sha256) || value.sha256.toLowerCase() !== sha256) {
+    invalidAttachReceipt("sha256 does not match the validated source PDF.");
+  }
+  if (value.status !== "created" && value.status !== "reused") {
+    invalidAttachReceipt("status must be created or reused.");
+  }
+  return {
+    libraryID: value.libraryID,
+    parentItemKey: value.parentItemKey,
+    attachmentKey: value.attachmentKey,
+    sha256: value.sha256.toLowerCase(),
+    status: value.status
+  };
+}
+
+function invalidCollectionMembershipReceipt(reason: string): never {
+  throw new Error(`Zotero Write Endpoint returned an invalid collection-membership receipt: ${reason}`);
+}
+
+function validateCollectionMembershipReceipt(
+  value: unknown,
+  itemKey: string,
+  collectionKey: string,
+  libraryID: number | undefined,
+  action: "add" | "remove"
+): CollectionMembershipResult {
+  if (!isRecord(value)) invalidCollectionMembershipReceipt("response must be an object.");
+  if (!isPositiveLibraryID(value.libraryID)) {
+    invalidCollectionMembershipReceipt("libraryID must be a positive integer.");
+  }
+  if (libraryID !== undefined && value.libraryID !== libraryID) {
+    invalidCollectionMembershipReceipt("libraryID does not match the requested library.");
+  }
+  if (value.itemKey !== itemKey || value.collectionKey !== collectionKey) {
+    invalidCollectionMembershipReceipt("item or collection key does not match the request.");
+  }
+  if (!isStringArray(value.before)) {
+    invalidCollectionMembershipReceipt("before must be an array of collection keys.");
+  }
+  if (!isStringArray(value.after)) {
+    invalidCollectionMembershipReceipt("after must be an array of collection keys.");
+  }
+  if (typeof value.changed !== "boolean") {
+    invalidCollectionMembershipReceipt("changed must be boolean.");
+  }
+  const before = new Set(value.before);
+  const after = new Set(value.after);
+  const expected = new Set(before);
+  if (action === "add") expected.add(collectionKey);
+  else expected.delete(collectionKey);
+  if (after.size !== expected.size || [...expected].some(key => !after.has(key)) ||
+      value.changed !== (before.has(collectionKey) !== after.has(collectionKey))) {
+    invalidCollectionMembershipReceipt("membership change does not match the requested action.");
+  }
+  return {
+    libraryID: value.libraryID,
+    itemKey: value.itemKey,
+    collectionKey: value.collectionKey,
+    before: value.before,
+    after: value.after,
+    changed: value.changed
+  };
+}
+
 export class ZoteroWriteClient {
   private detectedBaseUrl: string | null = null;
   private lastDetectAt = 0;
@@ -307,43 +566,44 @@ export class ZoteroWriteClient {
     patch: Record<string, unknown>,
     _version: number
   ): Promise<{ status: number; bodyText: string }> {
-    // Route to the plugin's item-update (in-process saveTx; no version handshake needed).
+    // Local plugin updates are explicit last-writer replacements; Zotero's sync
+    // version is not used as a local compare-and-swap token.
     const r = await callWritePlugin("item-update", { items: [{ key: itemKey, ...patch }] });
     return { status: 200, bodyText: JSON.stringify(r) };
   }
 
-  async addToCollection(itemKey: string, collectionKey: string): Promise<{
-    itemKey: string;
-    collectionKey: string;
-    before: string[];
-    after: string[];
-    changed: boolean;
-  }> {
-    const current = await this.getItemRaw(itemKey);
-    const before = (current.data.collections as string[] | undefined) || [];
-    if (before.includes(collectionKey)) {
-      return { itemKey, collectionKey, before, after: before, changed: false };
-    }
-    const after = [...before, collectionKey];
-    await this.patchItem(itemKey, { collections: after }, current.version);
-    return { itemKey, collectionKey, before, after, changed: true };
+  private async changeCollectionMembership(
+    itemKey: string,
+    collectionKey: string,
+    action: "add" | "remove",
+    libraryID?: number
+  ): Promise<CollectionMembershipResult> {
+    assertZoteroKey(itemKey, "itemKey");
+    assertZoteroKey(collectionKey, "collectionKey");
+    const validatedLibraryID = validateOptionalLibraryID(libraryID);
+    const result = await callWritePlugin("collection-membership", {
+      itemKey,
+      collectionKey,
+      action,
+      ...(validatedLibraryID === undefined ? {} : { libraryID: validatedLibraryID })
+    });
+    return validateCollectionMembershipReceipt(result, itemKey, collectionKey, validatedLibraryID, action);
   }
 
-  async removeFromCollection(itemKey: string, collectionKey: string): Promise<{
-    itemKey: string;
-    collectionKey: string;
-    before: string[];
-    after: string[];
-    changed: boolean;
-  }> {
-    const current = await this.getItemRaw(itemKey);
-    const before = (current.data.collections as string[] | undefined) || [];
-    if (!before.includes(collectionKey)) {
-      return { itemKey, collectionKey, before, after: before, changed: false };
-    }
-    const after = before.filter((k) => k !== collectionKey);
-    await this.patchItem(itemKey, { collections: after }, current.version);
-    return { itemKey, collectionKey, before, after, changed: true };
+  async addToCollection(
+    itemKey: string,
+    collectionKey: string,
+    libraryID?: number
+  ): Promise<CollectionMembershipResult> {
+    return this.changeCollectionMembership(itemKey, collectionKey, "add", libraryID);
+  }
+
+  async removeFromCollection(
+    itemKey: string,
+    collectionKey: string,
+    libraryID?: number
+  ): Promise<CollectionMembershipResult> {
+    return this.changeCollectionMembership(itemKey, collectionKey, "remove", libraryID);
   }
 
   async addByDoi(doi: string, collectionKey?: string): Promise<{
@@ -478,6 +738,27 @@ export class ZoteroWriteClient {
       createdAttachmentKey: writeResult.successful["0"]?.key || null,
       rawWriteResult: writeResult
     };
+  }
+
+  async attachFile(input: AttachFileInput): Promise<AttachFileResult> {
+    assertZoteroKey(input.parentItemKey, "parentItemKey");
+    const libraryID = validateOptionalLibraryID(input.libraryID);
+    if (input.title !== undefined && (typeof input.title !== "string" || !input.title.trim())) {
+      throw new Error("title must be a nonempty string when provided.");
+    }
+    const file = await canonicalPdfFile(input.filePath, input.expectedSha256);
+    const result = await callWritePlugin(
+      "attach-file",
+      {
+        parentItemKey: input.parentItemKey,
+        filePath: file.filePath,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        expectedSha256: file.sha256,
+        ...(libraryID === undefined ? {} : { libraryID })
+      },
+      ATTACH_FILE_TIMEOUT_MS
+    );
+    return validateAttachFileReceipt(result, input.parentItemKey, file.sha256, libraryID);
   }
 
   async addTag(
